@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # =================================================================
-# SillyTavern 管理脚本 (stx) - v3.7 多实例版
+# SillyTavern 管理脚本 (stx) - v3.8 多实例版
 # =================================================================
 # 支持在同一台服务器上运行最多 5 个独立的 SillyTavern 实例
 # 用法:
@@ -11,6 +11,19 @@
 # 与单实例版的 st 命令相互独立，可在同一台机器共存
 # 路径布局: 实例 N -> /root/SillyTavern_N (stN.service, /root/stN_backups)
 #           /root/SillyTavern 由单实例 st 版专用，本脚本不使用
+# =================================================================
+# v3.8 变更:
+#   - 升级: 云端与本地定时备份留档策略对齐——本地保留近 7 天存档（如 31 号保留 25~31 号），
+#     云端同步保留近 7 天完整日常存档 + 所有历史月份的 07 / 17 / 27 号定点存档（永久保留、
+#     无数量上限），跨月后上月普通日自动滑出清理仅留 07/17/27；同日重复执行自动去重留最新 1 份
+#   - 修复: 旧版实例 1 (/root/SillyTavern) 迁移至 _1 时自动将 rclone 配置 st-gdrive /
+#     st-onedrive 迁移重命名为 st1-*，同步修正 .st1_active_remote 及无编号 --cloud-backup 定时任务
+#   - 修复: 无头授权 read_long_token 兼容超 4KB 长 Token 与终端多行硬折行粘贴，并在所有退出路径
+#     自动排空残余输入缓冲，防止冲掉后续菜单
+#   - 修复: 重装实例更换端口时自动同步更新 Caddyfile 反代端口；配置新域名补齐按端口反查旧域名兜底；
+#     Caddy 块解析忽略双引号/反引号字符串内的 # 注释符与 {} 花括号
+#   - 优化: 新装默认关闭 browserLaunch.enabled 避免无头环境启动拉起浏览器；加固 SCP 远程路径转义，
+#     清理未使用变量与 ShellCheck 风格告警
 # =================================================================
 # v3.7 变更:
 #   - 修复: 在线热备份期间有人聊天触发 GNU tar 退出码 1 时，误判失败并 rm -f 删包导致
@@ -42,7 +55,6 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 # --- 常量 ---
 MAX_INSTANCES=5
 BJ_TZ="Asia/Shanghai"
-DATA_SUB_DIR="data/default-user"
 # 脚本统一安装路径：首次运行会把自身复制到这里（真实拷贝）
 # cron、stx 命令都指向它；与单实例版的 st 命令相互独立、可共存
 ST_BIN="/usr/local/bin/stx"
@@ -79,7 +91,6 @@ load_instance() {
     ACTIVE_REMOTE_FILE="/root/.st${id}_active_remote"
     CLOUD_PATH="SillyTavern_${id}_Backups"
     CONFIG_FILE="$ST_DIR/config.yaml"
-    FULL_DATA_PATH="$ST_DIR/$DATA_SUB_DIR"
     # 加载用户自定义的云端文件夹名（若存在）
     if [ -f "$CLOUD_PATH_FILE" ]; then
         local custom_path
@@ -138,9 +149,60 @@ migrate_legacy_instance1() {
     [ -f /root/.st_active_remote ] && mv /root/.st_active_remote /root/.st1_active_remote
     [ -f /etc/caddy/.st_domain ]   && mv /etc/caddy/.st_domain /etc/caddy/.st1_domain
 
-    # 定时重启条目：st.service -> st1.service（精确匹配，不碰 st2 等）
-    if crontab -l >/dev/null 2>&1; then
-        crontab -l 2>/dev/null | sed 's|systemctl restart st\.service|systemctl restart st1.service|' | crontab - 2>/dev/null
+    # 迁移 rclone remote: st-gdrive -> st1-gdrive, st-onedrive -> st1-onedrive
+    if command -v rclone &> /dev/null; then
+        local cur_remotes rconf rtype
+        cur_remotes=$(rclone listremotes 2>/dev/null)
+        rconf="${RCLONE_CONFIG:-$(rclone config file 2>/dev/null | awk 'NF{line=$0} END{print line}')}"
+        [ -z "$rconf" ] && rconf="/root/.config/rclone/rclone.conf"
+        for rtype in gdrive onedrive; do
+            if echo "$cur_remotes" | grep -qx "st-${rtype}:" && ! echo "$cur_remotes" | grep -qx "st1-${rtype}:"; then
+                if ! rclone config rename "st-${rtype}" "st1-${rtype}" </dev/null >/dev/null 2>&1; then
+                    if [ -f "$rconf" ]; then
+                        RTYPE="$rtype" perl -pi -e 's/^\s*\[st-\Q$ENV{RTYPE}\E\]\s*$/[st1-$ENV{RTYPE}]/' "$rconf"
+                    fi
+                elif [ -f "$rconf" ] && grep -qE "^\s*\[st-${rtype}\]\s*$" "$rconf" 2>/dev/null; then
+                    RTYPE="$rtype" perl -pi -e 's/^\s*\[st-\Q$ENV{RTYPE}\E\]\s*$/[st1-$ENV{RTYPE}]/' "$rconf"
+                fi
+            fi
+        done
+    fi
+
+    # 修正活跃云盘标记文件中的旧名称 (st-gdrive -> st1-gdrive / st-onedrive -> st1-onedrive)
+    if [ -f /root/.st1_active_remote ]; then
+        sed -i -E 's/^st-(gdrive|onedrive)$/st1-\1/' /root/.st1_active_remote
+    fi
+
+    # 定时任务迁移：st.service -> st1.service，旧版无编号 --cloud-backup -> $ST_BIN --cloud-backup 1
+    local old_cron
+    if old_cron=$(crontab -l 2>/dev/null) && [ -n "$old_cron" ]; then
+        local has_cb1=0
+        if printf '%s\n' "$old_cron" | awk '$0 !~ /^[[:space:]]*#/ && $0 ~ /--cloud-backup[ \t]+1[ \t]*$/ { found=1 } END { exit !found }'; then
+            has_cb1=1
+        fi
+        printf '%s\n' "$old_cron" | awk -v st_bin="$ST_BIN" -v has_cb1="$has_cb1" '
+            /^[[:space:]]*#/ { print; next }
+            {
+                if ($0 ~ /systemctl[[:space:]]+restart[[:space:]]+st\.service([[:space:]]|$)/) {
+                    gsub(/systemctl[[:space:]]+restart[[:space:]]+st\.service([[:space:]]|$)/, "systemctl restart st1.service ")
+                    sub(/[[:space:]]+$/, "")
+                }
+                if ($0 ~ /--cloud-backup[ \t]*$/) {
+                    if (has_cb1 == 1) { next }
+                    if ($1 ~ /^@/ && NF >= 3) {
+                        print $1, st_bin " --cloud-backup 1"
+                        has_cb1 = 1
+                        next
+                    }
+                    if (NF >= 6) {
+                        print $1, $2, $3, $4, $5, st_bin " --cloud-backup 1"
+                        has_cb1 = 1
+                        next
+                    }
+                }
+                print
+            }
+        ' | crontab - 2>/dev/null
     fi
 
     # 旧服务文件移除，按新路径重建 st1.service
@@ -314,6 +376,11 @@ init_config_defaults() {
         s/^listen:\s*false\b/listen: true/;
         s/^whitelistMode:\s*true\b/whitelistMode: false/;
         s/^basicAuthMode:\s*false\b/basicAuthMode: true/;
+        if (/^browserLaunch:\s*(#.*)?$/) { $in_bl = 1; }
+        elsif (/^\S/) { $in_bl = 0; }
+        elsif ($in_bl) {
+            s/^(\s*enabled:\s*)true\b/${1}false/;
+        }
     ' "$CONFIG_FILE"
 }
 
@@ -391,21 +458,38 @@ check_port_conflict() {
     return 1
 }
 
-# --- Caddy 安全块操作（忽略 # 注释的花括号深度计数，支持 tls{} 等嵌套块）---
+# --- Caddy 安全块操作（剥离双引号/反引号字面量与 # 注释的花括号深度计数，支持 tls{} 等嵌套块）---
 caddy_strip_block() {
     local file="$1"
     local domain="$2"
     [ -f "$file" ] || return 1
     awk -v target="$domain" '
-        function clean_line(s) {
-            sub(/(^|[[:space:]])#.*$/, "", s)
-            return s
-        }
-        function brace_delta(s,   i, c, d) {
-            s = clean_line(s)
-            d = 0
-            for (i = 1; i <= length(s); i++) {
+        function skeleton_line(s,   i, n, c, prev, in_dq, in_bt, esc, out) {
+            n = length(s); in_dq = 0; in_bt = 0; esc = 0; out = ""
+            for (i = 1; i <= n; i++) {
                 c = substr(s, i, 1)
+                if (in_dq) {
+                    if (esc) { esc = 0 }
+                    else if (c == "\\") { esc = 1 }
+                    else if (c == "\"") { in_dq = 0; out = out "\"" }
+                } else if (in_bt) {
+                    if (c == "`") { in_bt = 0; out = out "`" }
+                } else {
+                    if (c == "\"") { in_dq = 1; out = out "\"" }
+                    else if (c == "`") { in_bt = 1; out = out "`" }
+                    else if (c == "#") {
+                        prev = (i == 1) ? "" : substr(s, i - 1, 1)
+                        if (i == 1 || prev == " " || prev == "\t") { break }
+                        out = out c
+                    } else { out = out c }
+                }
+            }
+            return out
+        }
+        function brace_delta(sk,   i, n, c, d) {
+            n = length(sk); d = 0
+            for (i = 1; i <= n; i++) {
+                c = substr(sk, i, 1)
                 if (c == "{") d++
                 else if (c == "}") d--
             }
@@ -413,16 +497,16 @@ caddy_strip_block() {
         }
         BEGIN { in_block = 0; depth = 0; skip_blank = 0 }
         in_block == 0 {
-            cl = clean_line($0)
+            sk = skeleton_line($0)
             if (target != "") {
-                tmp = cl
+                tmp = sk
                 sub(/^[[:space:]]+/, "", tmp)
                 sub(/[[:space:]]+$/, "", tmp)
-                if (index(tmp, target) == 1 && index(cl, "{") > 0) {
+                if (index(tmp, target) == 1 && index(sk, "{") > 0) {
                     after = substr(tmp, length(target) + 1, 1)
                     if (after == "" || after == " " || after == "\t" || after == "," || after == "{") {
                         in_block = 1
-                        depth = brace_delta(cl)
+                        depth = brace_delta(sk)
                         if (depth <= 0) { in_block = 0; depth = 0 }
                         skip_blank = 1
                         next
@@ -435,7 +519,7 @@ caddy_strip_block() {
             next
         }
         {
-            depth += brace_delta($0)
+            depth += brace_delta(skeleton_line($0))
             if (depth <= 0) { in_block = 0; depth = 0 }
             next
         }
@@ -448,15 +532,32 @@ caddy_replace_port_in_block() {
     local newport="$3"
     [ -f "$file" ] || return 1
     awk -v target="$domain" -v newport="$newport" '
-        function clean_line(s) {
-            sub(/(^|[[:space:]])#.*$/, "", s)
-            return s
-        }
-        function brace_delta(s,   i, c, d) {
-            s = clean_line(s)
-            d = 0
-            for (i = 1; i <= length(s); i++) {
+        function skeleton_line(s,   i, n, c, prev, in_dq, in_bt, esc, out) {
+            n = length(s); in_dq = 0; in_bt = 0; esc = 0; out = ""
+            for (i = 1; i <= n; i++) {
                 c = substr(s, i, 1)
+                if (in_dq) {
+                    if (esc) { esc = 0 }
+                    else if (c == "\\") { esc = 1 }
+                    else if (c == "\"") { in_dq = 0; out = out "\"" }
+                } else if (in_bt) {
+                    if (c == "`") { in_bt = 0; out = out "`" }
+                } else {
+                    if (c == "\"") { in_dq = 1; out = out "\"" }
+                    else if (c == "`") { in_bt = 1; out = out "`" }
+                    else if (c == "#") {
+                        prev = (i == 1) ? "" : substr(s, i - 1, 1)
+                        if (i == 1 || prev == " " || prev == "\t") { break }
+                        out = out c
+                    } else { out = out c }
+                }
+            }
+            return out
+        }
+        function brace_delta(sk,   i, n, c, d) {
+            n = length(sk); d = 0
+            for (i = 1; i <= n; i++) {
+                c = substr(sk, i, 1)
                 if (c == "{") d++
                 else if (c == "}") d--
             }
@@ -464,17 +565,17 @@ caddy_replace_port_in_block() {
         }
         BEGIN { in_block = 0; depth = 0 }
         in_block == 0 {
-            cl = clean_line($0)
-            tmp = cl
+            sk = skeleton_line($0)
+            tmp = sk
             sub(/^[[:space:]]+/, "", tmp)
             sub(/[[:space:]]+$/, "", tmp)
-            if (target != "" && index(tmp, target) == 1 && index(cl, "{") > 0) {
+            if (target != "" && index(tmp, target) == 1 && index(sk, "{") > 0) {
                 after = substr(tmp, length(target) + 1, 1)
                 if (after == "" || after == " " || after == "\t" || after == "," || after == "{") {
                     in_block = 1
-                    depth = brace_delta(cl)
+                    depth = brace_delta(sk)
                     line_out = $0
-                    if (depth > 0) {
+                    if (sk ~ /reverse_proxy[[:space:]]+(localhost|127\.0\.0\.1):[0-9]+/) {
                         gsub(/reverse_proxy[[:space:]]+(localhost|127\.0\.0\.1):[0-9]+/, "reverse_proxy localhost:" newport, line_out)
                     }
                     print line_out
@@ -486,11 +587,12 @@ caddy_replace_port_in_block() {
             next
         }
         {
+            sk = skeleton_line($0)
             line_out = $0
-            if (in_block && depth > 0 && line_out !~ /^[[:space:]]*#/) {
+            if (in_block && depth > 0 && sk ~ /reverse_proxy[[:space:]]+(localhost|127\.0\.0\.1):[0-9]+/) {
                 gsub(/reverse_proxy[[:space:]]+(localhost|127\.0\.0\.1):[0-9]+/, "reverse_proxy localhost:" newport, line_out)
             }
-            depth += brace_delta($0)
+            depth += brace_delta(sk)
             if (depth <= 0) { in_block = 0; depth = 0 }
             print line_out
             next
@@ -503,15 +605,32 @@ caddy_find_domain_by_port() {
     local port="$2"
     [ -f "$file" ] && [ -n "$port" ] || return 1
     awk -v port="$port" '
-        function clean_line(s) {
-            sub(/(^|[[:space:]])#.*$/, "", s)
-            return s
-        }
-        function brace_delta(s,   i, c, d) {
-            s = clean_line(s)
-            d = 0
-            for (i = 1; i <= length(s); i++) {
+        function skeleton_line(s,   i, n, c, prev, in_dq, in_bt, esc, out) {
+            n = length(s); in_dq = 0; in_bt = 0; esc = 0; out = ""
+            for (i = 1; i <= n; i++) {
                 c = substr(s, i, 1)
+                if (in_dq) {
+                    if (esc) { esc = 0 }
+                    else if (c == "\\") { esc = 1 }
+                    else if (c == "\"") { in_dq = 0; out = out "\"" }
+                } else if (in_bt) {
+                    if (c == "`") { in_bt = 0; out = out "`" }
+                } else {
+                    if (c == "\"") { in_dq = 1; out = out "\"" }
+                    else if (c == "`") { in_bt = 1; out = out "`" }
+                    else if (c == "#") {
+                        prev = (i == 1) ? "" : substr(s, i - 1, 1)
+                        if (i == 1 || prev == " " || prev == "\t") { break }
+                        out = out c
+                    } else { out = out c }
+                }
+            }
+            return out
+        }
+        function brace_delta(sk,   i, n, c, d) {
+            n = length(sk); d = 0
+            for (i = 1; i <= n; i++) {
+                c = substr(sk, i, 1)
                 if (c == "{") d++
                 else if (c == "}") d--
             }
@@ -519,16 +638,16 @@ caddy_find_domain_by_port() {
         }
         BEGIN { in_block = 0; depth = 0; cur_dom = "" }
         in_block == 0 {
-            cl = clean_line($0)
-            if (index(cl, "{") > 0) {
-                tmp = cl
+            sk = skeleton_line($0)
+            if (index(sk, "{") > 0) {
+                tmp = sk
                 sub(/^[[:space:]]+/, "", tmp)
                 sub(/[[:space:],{].*$/, "", tmp)
                 if (tmp != "" && substr(tmp, 1, 1) != "(" && substr(tmp, 1, 1) != "{") {
                     in_block = 1
                     cur_dom = tmp
-                    depth = brace_delta(cl)
-                    if (cl ~ ("reverse_proxy[[:space:]]+(localhost|127\\.0\\.0\\.1):" port "([^0-9]|$)")) {
+                    depth = brace_delta(sk)
+                    if (sk ~ ("reverse_proxy[[:space:]]+(localhost|127\\.0\\.0\\.1):" port "([^0-9]|$)")) {
                         print cur_dom
                         exit
                     }
@@ -538,15 +657,48 @@ caddy_find_domain_by_port() {
             next
         }
         {
-            cl = clean_line($0)
-            if (cl ~ ("reverse_proxy[[:space:]]+(localhost|127\\.0\\.0\\.1):" port "([^0-9]|$)")) {
+            sk = skeleton_line($0)
+            if (sk ~ ("reverse_proxy[[:space:]]+(localhost|127\\.0\\.0\\.1):" port "([^0-9]|$)")) {
                 print cur_dom
                 exit
             }
-            depth += brace_delta(cl)
+            depth += brace_delta(sk)
             if (depth <= 0) { in_block = 0; depth = 0; cur_dom = "" }
         }
     ' "$file"
+}
+
+sync_caddy_port() {
+    local old_port="$1"
+    local new_port="$2"
+    local caddyfile="${CADDYFILE_OVERRIDE:-/etc/caddy/Caddyfile}"
+    command -v caddy &> /dev/null && [ -f "$caddyfile" ] || return 0
+
+    local st_domain=""
+    if [ -f "$CADDY_DOMAIN_FILE" ]; then
+        st_domain=$(cat "$CADDY_DOMAIN_FILE")
+    elif [ -n "$old_port" ]; then
+        st_domain=$(caddy_find_domain_by_port "$caddyfile" "$old_port")
+        [ -n "$st_domain" ] && echo "$st_domain" > "$CADDY_DOMAIN_FILE"
+    fi
+
+    if [ -n "$st_domain" ] && grep -qF "$st_domain" "$caddyfile" 2>/dev/null; then
+        local tmpfile
+        tmpfile=$(mktemp)
+        caddy_replace_port_in_block "$caddyfile" "$st_domain" "$new_port" > "$tmpfile"
+        if cmp -s "$tmpfile" "$caddyfile" 2>/dev/null; then
+            rm -f "$tmpfile"
+            return 0
+        fi
+        if caddy validate --config "$tmpfile" --adapter caddyfile > /dev/null 2>&1; then
+            mv "$tmpfile" "$caddyfile" && chmod 644 "$caddyfile"
+            systemctl reload caddy 2>/dev/null || systemctl restart caddy 2>/dev/null
+            info "Caddy 反代已同步: $st_domain -> localhost:$new_port"
+        else
+            rm -f "$tmpfile"
+            warn "Caddyfile 修改后验证失败，已保留原配置，请手动检查"
+        fi
+    fi
 }
 
 domain_used_by_other_instance() {
@@ -644,6 +796,8 @@ install_st() {
 
     local keep_data="n"
     local stash_data_dir=""
+    local prev_port=""
+    [ -f "$CONFIG_FILE" ] && prev_port=$(get_st_port)
 
     # 重装保护：强制无节流备份（若备份失败立即中止，绝不往下 rm -rf）
     if [ -d "$ST_DIR/data/default-user" ]; then
@@ -732,7 +886,7 @@ install_st() {
             if ! kill -0 "$IPID" 2>/dev/null; then
                 error "Node 进程意外退出"; break
             fi
-            sleep 1; ((count++))
+            sleep 1; ((++count))
         done
         kill "$IPID" 2>/dev/null
         wait "$IPID" 2>/dev/null
@@ -747,7 +901,7 @@ install_st() {
     # 自动计算首个无冲突的建议端口
     local suggested_port=$((8000 + CURRENT_INSTANCE))
     while check_port_conflict "$suggested_port" >/dev/null 2>&1 && [ $suggested_port -lt 65500 ]; do
-        ((suggested_port++))
+        ((++suggested_port))
     done
 
     local custom_port="" conflict_reason=""
@@ -783,6 +937,9 @@ install_st() {
     install_service_file
     systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
     systemctl start "$SERVICE_NAME"
+    if [ -f "$CADDY_DOMAIN_FILE" ] || [ -n "$prev_port" ]; then
+        sync_caddy_port "$prev_port" "$custom_port"
+    fi
     sleep 2
     if check_status; then
         success "实例 $CURRENT_INSTANCE 安装完成 (端口 $custom_port)"
@@ -848,10 +1005,60 @@ pack_user_data() {
     fi
 }
 
+# 计算 YYYYMMDD 往前推 6 天（含当天共 7 个自然日窗口，UTC 正午锚定彻底规避夏令时与时区语法歧义）
+ymd_window_7d_cutoff() {
+    local ref_ymd="$1"
+    local ref_epoch
+    ref_epoch=$(date -u -d "${ref_ymd:0:4}-${ref_ymd:4:2}-${ref_ymd:6:2} 12:00:00" "+%s" 2>/dev/null) || return 1
+    [ -n "$ref_epoch" ] || return 1
+    date -u -d "@$((ref_epoch - 6 * 86400))" "+%Y%m%d" 2>/dev/null
+}
+
 # --- 本地备份滚动清理（仅清理 AUTO 与 CLOUD，手动备份永不删除）---
+# - CLOUD: 同日重复包仅保留最新 1 份，并保留最近 7 天存档（如 31 号保留 25~31 号）
+# - AUTO: 保留最近 7 份升级/重装/切版本前的自动快照
 cleanup_old_backups() {
     local type="$1"
     local max=7
+    [ -d "$BACKUP_DIR" ] || return 0
+
+    if [ "$type" == "CLOUD" ]; then
+        local cloud_files=()
+        mapfile -t cloud_files < <(
+            find "$BACKUP_DIR" -maxdepth 1 -type f -name "ST${CURRENT_INSTANCE}_Backup_*_CLOUD.tar.gz" -printf '%f\n' 2>/dev/null | \
+            LC_ALL=C sort -r
+        )
+        [ ${#cloud_files[@]} -eq 0 ] && return 0
+
+        local newest_ymd="" cutoff_ymd=""
+        if [[ "${cloud_files[0]}" =~ ^ST${CURRENT_INSTANCE}_Backup_([0-9]{8})_[0-9]{4}_CLOUD\.tar\.gz$ ]]; then
+            newest_ymd="${BASH_REMATCH[1]}"
+            cutoff_ymd=$(ymd_window_7d_cutoff "$newest_ymd")
+        fi
+
+        local -A seen_local_day=()
+        local kept_days=0 fname ymd
+        for fname in "${cloud_files[@]}"; do
+            if [[ "$fname" =~ ^ST${CURRENT_INSTANCE}_Backup_([0-9]{8})_[0-9]{4}_CLOUD\.tar\.gz$ ]]; then
+                ymd="${BASH_REMATCH[1]}"
+                if [ -n "${seen_local_day[$ymd]+x}" ]; then
+                    rm -f "$BACKUP_DIR/$fname"
+                    continue
+                fi
+                seen_local_day["$ymd"]=1
+                ((++kept_days))
+                if [ -n "$cutoff_ymd" ]; then
+                    if [ "$ymd" -lt "$cutoff_ymd" ]; then
+                        rm -f "$BACKUP_DIR/$fname"
+                    fi
+                elif [ "$kept_days" -gt "$max" ]; then
+                    rm -f "$BACKUP_DIR/$fname"
+                fi
+            fi
+        done
+        return 0
+    fi
+
     local pattern="*_${type}.tar.gz"
     local files=()
     mapfile -t files < <(ls -t "$BACKUP_DIR"/$pattern 2>/dev/null)
@@ -885,7 +1092,8 @@ create_backup_auto() {
         return 1
     fi
 
-    local bname="ST${CURRENT_INSTANCE}_Backup_$(TZ="$BJ_TZ" date +%Y%m%d_%H%M)_AUTO.tar.gz"
+    local bname
+    bname="ST${CURRENT_INSTANCE}_Backup_$(TZ="$BJ_TZ" date +%Y%m%d_%H%M)_AUTO.tar.gz"
     echo -e "${CYAN}>>> 正在进行自动备份...${NC}"
     if pack_user_data "$BACKUP_DIR/$bname"; then
         success "自动备份完成: $bname"
@@ -929,12 +1137,18 @@ perform_scp_upload() {
     fi
 
     info "正在上传: $(basename "$file") -> ${scp_target}:${remote_path}/"
+    local remote_mkdir_cmd
     if [[ "$remote_path" == "~/"* ]]; then
         local rel_sub="${remote_path#\~/}"
-        ssh -p "$remote_port" "${remote_user}@${remote_host}" "mkdir -p \"\$HOME/${rel_sub}\"" 2>/dev/null
+        local rel_escaped
+        printf -v rel_escaped '%q' "$rel_sub"
+        remote_mkdir_cmd="mkdir -p \"\$HOME/\"${rel_escaped}"
     else
-        ssh -p "$remote_port" "${remote_user}@${remote_host}" "mkdir -p '${remote_path}'" 2>/dev/null
+        local path_escaped
+        printf -v path_escaped '%q' "$remote_path"
+        remote_mkdir_cmd="mkdir -p ${path_escaped}"
     fi
+    ssh -p "$remote_port" "${remote_user}@${remote_host}" "$remote_mkdir_cmd" 2>/dev/null
     scp -P "$remote_port" "$file" "${scp_target}:${remote_path}/" && \
         success "上传完成" || error "上传失败"
 }
@@ -973,7 +1187,7 @@ get_rclone_remote() {
     if [ -f "$ACTIVE_REMOTE_FILE" ]; then
         local active
         active=$(cat "$ACTIVE_REMOTE_FILE")
-        if echo "$all" | grep -qx "${active}:"; then
+        if [[ "$active" =~ ^${prefix}-(gdrive|onedrive)$ ]] && echo "$all" | grep -qx "${active}:"; then
             echo "$active"
             return
         fi
@@ -987,8 +1201,9 @@ get_rclone_remote() {
 
 # 云端留档清理：
 # - 仅扫描本实例自动备份包 ST{N}_Backup_YYYYMMDD_HHMM_CLOUD.tar.gz（手动上传的包永不删除）
-# - 每月 07、17、27 号全部永久保留（不设数量上限；同一天若跑多次仅保留当天最新 1 份）
-# - 非 07/17/27 普通日期：仅保留最新 1 份日常救急滚动包（若最新包本身是 07/17/27 则普通日 0 残留）
+# - 同日重复执行仅保留当天最新 1 份
+# - 最近 7 天日常存档完整保留（以最新包日期起算近 7 个自然日，如 31 号保留 25~31 号，与本地 7 天对齐）
+# - 所有历史月份的 07、17、27 号定点存档永久保留（不设数量上限；跨月后上月普通日自动滑出清理仅剩 07/17/27）
 cleanup_cloud_backups() {
     local remote="$1"
     local cloud_path="$2"
@@ -1008,46 +1223,59 @@ cleanup_cloud_backups() {
         grep -E "^ST${CURRENT_INSTANCE}_Backup_[0-9]{8}_[0-9]{4}_CLOUD\.tar\.gz$" | \
         LC_ALL=C sort -r
     )
-    if [ ${#sorted_files[@]} -le 1 ]; then
-        CLOUD_CLEAN_SUMMARY="云端当前共 ${#sorted_files[@]} 份自动备份，无需清理"
-        return 0
+    [ ${#sorted_files[@]} -eq 0 ] && return 0
+
+    local newest_ymd="" cutoff_ymd=""
+    if [[ "${sorted_files[0]}" =~ ^ST${CURRENT_INSTANCE}_Backup_([0-9]{8})_[0-9]{4}_CLOUD\.tar\.gz$ ]]; then
+        newest_ymd="${BASH_REMATCH[1]}"
+        cutoff_ymd=$(ymd_window_7d_cutoff "$newest_ymd")
     fi
 
-    local latest_kept=0
-    local -A kept_milestone_day=()
+    local -A seen_day=()
     local to_delete=()
-    local fname ymd dd
+    local kept_recent=0 kept_milestone=0 kept_total=0
+    local fname ymd dd is_recent is_milestone
 
     for fname in "${sorted_files[@]}"; do
         if [[ "$fname" =~ ^ST${CURRENT_INSTANCE}_Backup_([0-9]{6}([0-9]{2}))_[0-9]{4}_CLOUD\.tar\.gz$ ]]; then
             ymd="${BASH_REMATCH[1]}"
             dd="${BASH_REMATCH[2]}"
-            if [[ "$dd" == "07" || "$dd" == "17" || "$dd" == "27" ]]; then
-                if [ -z "${kept_milestone_day[$ymd]+x}" ]; then
-                    kept_milestone_day["$ymd"]=1
-                    latest_kept=1
-                else
-                    to_delete+=("$fname")
-                fi
+
+            if [ -n "${seen_day[$ymd]+x}" ]; then
+                to_delete+=("$fname")
+                continue
+            fi
+            seen_day["$ymd"]=1
+
+            is_recent=0
+            is_milestone=0
+            if [ -n "$cutoff_ymd" ]; then
+                [ "$ymd" -ge "$cutoff_ymd" ] && is_recent=1
             else
-                if [ $latest_kept -eq 0 ]; then
-                    latest_kept=1
-                else
-                    to_delete+=("$fname")
-                fi
+                [ "${#seen_day[@]}" -le 7 ] && is_recent=1
+            fi
+            [[ "$dd" == "07" || "$dd" == "17" || "$dd" == "27" ]] && is_milestone=1
+
+            if [ $is_recent -eq 1 ] || [ $is_milestone -eq 1 ]; then
+                [ $is_recent -eq 1 ] && ((++kept_recent))
+                [ $is_milestone -eq 1 ] && ((++kept_milestone))
+                ((++kept_total))
+            else
+                to_delete+=("$fname")
             fi
         fi
     done
 
-    local del_ok=0 del_fail=0 f
+    local del_ok=0 del_fail=0 f fail_note=""
     for f in "${to_delete[@]}"; do
         if rclone deletefile "${remote}:${cloud_path}/${f}" 2>/dev/null; then
-            ((del_ok++))
+            ((++del_ok))
         else
-            ((del_fail++))
+            ((++del_fail))
         fi
     done
-    CLOUD_CLEAN_SUMMARY="清理过期日常包 ${del_ok} 份${del_fail:+ (失败 ${del_fail} 份)}，保留 7/17/27 存档 ${#kept_milestone_day[@]} 份"
+    [ "$del_fail" -gt 0 ] && fail_note=" (失败 ${del_fail} 份)"
+    CLOUD_CLEAN_SUMMARY="清理过期日常包 ${del_ok} 份${fail_note}，保留近7日 ${kept_recent} 份、7/17/27 存档 ${kept_milestone} 份（云端共 ${kept_total} 份）"
     return 0
 }
 
@@ -1070,8 +1298,9 @@ run_cloud_backup_job() {
         return 1
     fi
 
-    local cb_bname="ST${CURRENT_INSTANCE}_Backup_$(TZ="$BJ_TZ" date +%Y%m%d_%H%M)_CLOUD.tar.gz"
-    local full_pkg="$BACKUP_DIR/$cb_bname"
+    local cb_bname full_pkg
+    cb_bname="ST${CURRENT_INSTANCE}_Backup_$(TZ="$BJ_TZ" date +%Y%m%d_%H%M)_CLOUD.tar.gz"
+    full_pkg="$BACKUP_DIR/$cb_bname"
     [ "$quiet" -eq 0 ] && info "正在打包: $cb_bname ..."
 
     if ! pack_user_data "$full_pkg"; then
@@ -1113,24 +1342,95 @@ run_cloud_backup_job() {
     return $ret
 }
 
-# 读取超长单行 token（临时关闭 Linux 终端 icanon 4095 字节行缓冲上限，防止 OneDrive 超长 JSON 截断）
+# 读取超长/多行折行 token（关闭 icanon 4095 字节行缓冲上限，兼容 Windows 终端硬折行与前后提示语）
 read_long_token() {
     local prompt="$1"
-    local raw=""
+    local saved_stty=""
     if [ -t 0 ] && command -v stty &>/dev/null; then
-        local saved_stty
         saved_stty=$(stty -g 2>/dev/null)
-        printf '%s' "$prompt" >&2
         trap 'stty "$saved_stty" 2>/dev/null' INT TERM
-        stty -icanon icrnl 2>/dev/null
-        IFS= read -r raw
+        stty -icanon min 1 time 0 icrnl 2>/dev/null
+        printf '%s' "$prompt" >&2
+    else
+        printf '%s' "$prompt" >&2
+    fi
+
+    local extracted
+    extracted=$(perl -e '
+        use strict;
+        use warnings;
+        sub drain_stdin {
+            while (1) {
+                my $rin = "";
+                vec($rin, fileno(STDIN), 1) = 1;
+                my $ready = select($rin, undef, undef, 0.08);
+                last if !$ready || $ready <= 0;
+                my $drain = "";
+                my $rn = sysread(STDIN, $drain, 65536);
+                last if !defined($rn) || $rn == 0;
+            }
+        }
+        my $acc = "";
+        my $json = "";
+        while (1) {
+            my $buf = "";
+            my $n = sysread(STDIN, $buf, 65536);
+            last if !defined($n) || $n == 0;
+            $acc .= $buf;
+
+            # 空行直接回车：取消输入
+            if ($acc !~ /\S/ && $acc =~ /[\r\n]/) {
+                last;
+            }
+
+            # 剥离终端自动折行产生的 CR/LF 后提取首个括号平衡的 {...} JSON 对象
+            my $clean = $acc;
+            $clean =~ tr/\r\n//d;
+            my $start = index($clean, "{");
+            if ($start >= 0) {
+                my $depth = 0;
+                my $in_str = 0;
+                my $esc = 0;
+                my $len = length($clean);
+                for (my $i = $start; $i < $len; $i++) {
+                    my $c = substr($clean, $i, 1);
+                    if ($in_str) {
+                        if ($esc) { $esc = 0; }
+                        elsif ($c eq "\\") { $esc = 1; }
+                        elsif ($c eq "\"") { $in_str = 0; }
+                    } else {
+                        if ($c eq "\"") { $in_str = 1; }
+                        elsif ($c eq "{") { $depth++; }
+                        elsif ($c eq "}") {
+                            $depth--;
+                            if ($depth == 0) {
+                                $json = substr($clean, $start, $i - $start + 1);
+                                last;
+                            }
+                        }
+                    }
+                }
+                last if $json ne "";
+                # 已出现 { 但未闭合：若用户连续按两次回车则中止等待
+                last if $acc =~ /\r?\n\r?\n\z/;
+            } elsif ($acc =~ /[\r\n]/) {
+                # 尚未出现 { 但已有换行（可能是连带复制了 Paste the following 标题行，或输入了无效文本）
+                my $rin = "";
+                vec($rin, fileno(STDIN), 1) = 1;
+                my $ready = select($rin, undef, undef, 0.15);
+                last if !$ready || $ready <= 0;
+            }
+        }
+        drain_stdin();
+        print $json;
+    ')
+
+    if [ -n "$saved_stty" ]; then
         stty "$saved_stty" 2>/dev/null
         trap - INT TERM
         echo >&2
-    else
-        read -r -p "$prompt" raw
     fi
-    printf '%s' "$raw" | tr -d '\r' | sed -n 's/^[^{]*\({.*}\)[^}]*$/\1/p'
+    printf '%s' "$extracted"
 }
 
 cloud_menu() {
@@ -1168,7 +1468,7 @@ cloud_menu() {
         fi
 
         echo -e "云端目录: ${CYAN}$CLOUD_PATH${NC}"
-        echo -e "留档规则: ${CYAN}每月 7 / 17 / 27 号永久留档(无上限) + 最新 1 份日常滚动包${NC}"
+        echo -e "留档规则: ${CYAN}近 7 天完整日常存档 + 每月 7 / 17 / 27 号永久留档(无上限)${NC}"
 
         local cron_line
         cron_line=$(get_cloud_cron_line "$CURRENT_INSTANCE")
@@ -1248,6 +1548,7 @@ cloud_menu() {
                     local ssh_ip ipv4 ipv6 server_ip ssh_user
                     ssh_user="${SUDO_USER:-root}"
                     ssh_ip=$(echo "$SSH_CONNECTION" | awk '{print $3}')
+                    ssh_ip="${ssh_ip#::ffff:}"
                     ipv4=$(curl -s4 --connect-timeout 3 ip.sb 2>/dev/null || curl -s4 --connect-timeout 3 ifconfig.me 2>/dev/null)
                     [ -z "$ipv4" ] && ipv4=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v '^127\.' | head -1)
                     ipv6=$(curl -s6 --connect-timeout 3 ip.sb 2>/dev/null || curl -s6 --connect-timeout 3 ifconfig.me 2>/dev/null)
@@ -1296,11 +1597,14 @@ cloud_menu() {
                             echo -e "${YELLOW}请在你的本地电脑终端运行：${NC}"
                             echo -e "  ${CYAN}rclone authorize \"${drive_type}\"${NC}"
                             echo -e "浏览器授权完成后，复制终端里 Paste the following 下方那整段 ${YELLOW}{...} JSON${NC}"
-                            echo -e "${CYAN}(已开启防 4096 字节截断模式，请一次性直接粘贴完整 JSON 后按回车)${NC}"
+                            echo -e "${CYAN}(支持超 4KB 长 Token 与 Windows 终端多行折行直接粘贴；直接按回车可取消)${NC}"
                             local token_json
                             token_json=$(read_long_token "请粘贴 token JSON: ")
-                            if [ -z "$token_json" ] || ! echo "$token_json" | grep -q '"access_token"'; then
-                                error "token 格式不正确（未识别到完整的 access_token JSON）"
+                            if [ -z "$token_json" ]; then
+                                warn "未检测到有效 JSON 输入，已取消"
+                                read -p "按回车继续..."; continue
+                            elif ! echo "$token_json" | grep -q '"access_token"'; then
+                                error "token 格式不正确（未识别到 access_token 字段）"
                                 read -p "按回车继续..."; continue
                             fi
                             info "正在创建云盘配置（若 OneDrive 询问盘符，直接按默认提示回车即可）..."
@@ -1410,9 +1714,9 @@ cloud_menu() {
                 local cron_line
                 cron_line=$(get_cloud_cron_line "$CURRENT_INSTANCE")
                 echo -e "--------------------------------------------------------------"
-                echo -e "留档规则说明：每天准点打包上传后，自动清理过期的普通日备份，"
-                echo -e "网盘永久保留所有 ${CYAN}每月 7 号、17 号、27 号${NC} 的存档（无数量上限）"
-                echo -e "外加 ${CYAN}最新 1 份${NC} 日常救急滚动包。"
+                echo -e "留档规则说明：每天准点打包上传后，本地保留最近 7 天存档；"
+                echo -e "网盘同步保留 ${CYAN}最近 7 天完整日常存档${NC}（如 31 号保留 25~31 号），"
+                echo -e "并永久保留所有历史月份 ${CYAN}07 号、17 号、27 号${NC} 的定点存档（无上限）。"
                 echo -e "--------------------------------------------------------------"
                 if [ -n "$cron_line" ]; then
                     local ct_local ct_bj
@@ -1526,7 +1830,7 @@ cloud_menu() {
                 ;;
             10)
                 echo -e "--------------------------------------------------------------"
-                echo -e "  1. 立即执行一次自动云备份（打包 + 上传 + 按 7/17/27 规则清理旧日常包）"
+                echo -e "  1. 立即执行一次自动云备份（打包 + 上传 + 保留近7日与 7/17/27 存档）"
                 echo -e "  2. 查看最近自动备份日志 ($CLOUD_LOG_FILE)"
                 echo -e "  0. 返回"
                 echo -e "--------------------------------------------------------------"
@@ -1575,7 +1879,7 @@ data_menu() {
                 echo -e "  $((i+2)). $f_name"
                 echo -e "     >> 大小: $f_size  |  时间: $f_time${mark}"
                 echo -e "--------------------------------------------------------------"
-                ((i++))
+                ((++i))
             done
         fi
         echo -e "  0. 返回主菜单"
@@ -1587,7 +1891,8 @@ data_menu() {
         if [ "$choice" == "0" ]; then return; fi
         if [ "$choice" == "c" ] || [ "$choice" == "C" ]; then cloud_menu; continue; fi
         if [ "$choice" == "1" ]; then
-            local bname="ST${CURRENT_INSTANCE}_Backup_$(TZ="$BJ_TZ" date +%Y%m%d_%H%M).tar.gz"
+            local bname
+            bname="ST${CURRENT_INSTANCE}_Backup_$(TZ="$BJ_TZ" date +%Y%m%d_%H%M).tar.gz"
             if [ -d "$ST_DIR/data/default-user" ]; then
                 if pack_user_data "$BACKUP_DIR/$bname"; then
                     success "备份已创建: $bname"
@@ -1656,7 +1961,7 @@ calibrate_timezone_shanghai() {
         return 0
     fi
 
-    local old_cron new_cron="" line m h rest bj_h converted=0
+    local old_cron new_cron="" line h rest bj_h converted=0
     old_cron=$(crontab -l 2>/dev/null || true)
     if [ -n "$old_cron" ]; then
         while IFS= read -r line; do
@@ -1666,7 +1971,7 @@ calibrate_timezone_shanghai() {
                 if [[ "$rest" =~ (systemctl[[:space:]]+restart[[:space:]]+st[0-9]*\.service|--cloud-backup([[:space:]]+[0-9]+)?)[[:space:]]*$ ]]; then
                     bj_h=$(local_to_bj_hour "$h")
                     line="0 $bj_h * * * $rest"
-                    ((converted++))
+                    ((++converted))
                 fi
             fi
             new_cron+="${line}"$'\n'
@@ -1876,7 +2181,7 @@ version_menu() {
 
 # Caddy 域名反代管理
 caddy_menu() {
-    local CADDYFILE="/etc/caddy/Caddyfile"
+    local CADDYFILE="${CADDYFILE_OVERRIDE:-/etc/caddy/Caddyfile}"
     while true; do
         clear
         echo -e "=============================================================="
@@ -1956,7 +2261,11 @@ caddy_menu() {
                     error "域名 $domain 已被 ${other_holder} 绑定，请更换其它子域名"
                 else
                     local old_domain=""
-                    [ -f "$CADDY_DOMAIN_FILE" ] && old_domain=$(cat "$CADDY_DOMAIN_FILE")
+                    if [ -f "$CADDY_DOMAIN_FILE" ]; then
+                        old_domain=$(cat "$CADDY_DOMAIN_FILE")
+                    elif [ -f "$CADDYFILE" ]; then
+                        old_domain=$(caddy_find_domain_by_port "$CADDYFILE" "$st_port")
+                    fi
 
                     if [ -f "$CADDYFILE" ] && [ "$domain" != "$old_domain" ] && grep -qE "^[[:space:]]*${domain}([[:space:],{]|$)" "$CADDYFILE" 2>/dev/null; then
                         warn "Caddyfile 中已存在 $domain 的其它站点块"
@@ -2372,7 +2681,7 @@ while true; do
 
     clear
     echo -e "=============================================================="
-    echo -e "   SillyTavern 管理脚本 (stx) - v3.7 多实例版"
+    echo -e "   SillyTavern 管理脚本 (stx) - v3.8 多实例版"
     echo -e "   ${CYAN}[实例 $CURRENT_INSTANCE | 端口 $st_port | $ST_DIR]${NC}"
     echo -e "=============================================================="
     echo -e "当前状态: $STATUS_TEXT"
@@ -2488,27 +2797,7 @@ while true; do
                 old_port=$(get_st_port)
                 update_config_port "$p"
                 systemctl restart "$SERVICE_NAME"
-                if command -v caddy &> /dev/null && [ -f /etc/caddy/Caddyfile ]; then
-                    st_domain=""
-                    if [ -f "$CADDY_DOMAIN_FILE" ]; then
-                        st_domain=$(cat "$CADDY_DOMAIN_FILE")
-                    else
-                        st_domain=$(caddy_find_domain_by_port /etc/caddy/Caddyfile "$old_port")
-                        [ -n "$st_domain" ] && echo "$st_domain" > "$CADDY_DOMAIN_FILE"
-                    fi
-                    if [ -n "$st_domain" ] && grep -qF "$st_domain" /etc/caddy/Caddyfile 2>/dev/null; then
-                        tmpfile=$(mktemp)
-                        caddy_replace_port_in_block /etc/caddy/Caddyfile "$st_domain" "$p" > "$tmpfile"
-                        if caddy validate --config "$tmpfile" --adapter caddyfile > /dev/null 2>&1; then
-                            mv "$tmpfile" /etc/caddy/Caddyfile && chmod 644 /etc/caddy/Caddyfile
-                            systemctl reload caddy 2>/dev/null
-                            info "Caddy 反代已同步: $st_domain -> localhost:$p"
-                        else
-                            rm -f "$tmpfile"
-                            warn "Caddyfile 修改后验证失败，已保留原配置，请手动检查"
-                        fi
-                    fi
-                fi
+                sync_caddy_port "$old_port" "$p"
                 success "端口已修改为 $p"
             fi
             read -p "按回车继续..." ;;
