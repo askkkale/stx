@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # =================================================================
-# SillyTavern 管理脚本 (stx) - v3.9 多实例版
+# SillyTavern 管理脚本 (stx) - v3.10 多实例版
 # =================================================================
 # 支持在同一台服务器上运行多个独立的 SillyTavern 实例（上限可自选 1~20，默认 5）
 # 用法:
@@ -9,12 +9,20 @@
 #   stx N                  — 直接管理实例 N (1 ~ 当前实例上限)
 #   stx ls / list          — 列出所有已安装实例的状态、备注、域名与端口
 #   stx update [-y]        — 在线检查并更新 stx 管理脚本自身
+#   stx --local-backup [N] — 静默执行纯本地定时备份与自定义天数滚动清理（免云盘）
 #   stx --cloud-backup [N] — 静默云备份与云端滚动留档（定时任务用）
 #   stx -h / --help        — 查看命令行用法说明
 #   stx -v / --version     — 查看当前脚本版本号
 # 与单实例版的 st 命令相互独立，可在同一台机器共存
 # 路径布局: 实例 N -> /root/SillyTavern_N (stN.service, /root/stN_backups, 建议端口 8001 起排)
 #           /root/SillyTavern 由单实例 st 版专用，本脚本不使用
+# =================================================================
+# v3.10 变更:
+#   - 新增: 纯本地定时备份模式（免 rclone / 免云盘授权）——支持设置每日自动本地备份时间与自定义
+#     保留天数（1~365 天，默认 7 天），按自然日滑动窗口自动去重清理并记录独立 local_backup.log
+#   - 新增: 支持单实例或批量一键将「定时云备份」切换接管为「纯本地定时备份」（自动沿用原备份时间、
+#     关闭过期云盘上传报错，并将已有本地 _CLOUD 归档平滑纳管至本地保留窗口）
+#   - 新增: 命令行支持 `stx --local-backup [N]`，并在 [9. 数据备份与恢复] 菜单直显本地/云端定时状态
 # =================================================================
 # v3.9 变更:
 #   - 新增: 实例槽位上限支持自选（1~20）——首次运行引导设定最大槽位数（先装实例 1，其余按需创建），
@@ -79,11 +87,13 @@
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # --- 常量 ---
-STX_VERSION="v3.9"
+STX_VERSION="v3.10"
 DEFAULT_MAX_INSTANCES=5
 HARD_MAX_INSTANCES=20
 MAX_INSTANCES=$DEFAULT_MAX_INSTANCES
 MAX_INSTANCES_FILE="/root/.stx_max_instances"
+DEFAULT_LOCAL_KEEP_DAYS=7
+MAX_LOCAL_KEEP_DAYS=365
 STX_RAW_URL="${STX_UPDATE_URL:-https://raw.githubusercontent.com/askkkale/stx/main/stx.sh}"
 BJ_TZ="Asia/Shanghai"
 # 脚本统一安装路径：首次运行会把自身复制到这里（真实拷贝）
@@ -136,6 +146,7 @@ show_cli_usage() {
     echo "  stx <1-${MAX_INSTANCES}>              直接管理指定实例 N (1-${MAX_INSTANCES}，上限可在多实例管理中调整)"
     echo "  stx ls                 列出所有已安装实例的状态、备注、域名与端口"
     echo "  stx update [-y]        在线检查并更新 stx 脚本自身"
+    echo "  stx --local-backup [N] 静默执行实例 N (默认 1) 的纯本地定时备份与按天清理"
     echo "  stx --cloud-backup [N] 静默执行实例 N (默认 1) 的云端备份与滚动留档"
     echo "  stx -h, --help         显示本帮助信息"
     echo "  stx -v, --version      显示脚本版本号"
@@ -179,10 +190,12 @@ load_instance() {
     SERVICE_FILE="/etc/systemd/system/st${id}.service"
     BACKUP_DIR="/root/st${id}_backups"
     CLOUD_LOG_FILE="$BACKUP_DIR/cloud_backup.log"
+    LOCAL_LOG_FILE="$BACKUP_DIR/local_backup.log"
     CADDY_DOMAIN_FILE="/etc/caddy/.st${id}_domain"
     LAST_BACKUP_FILE="/root/.last_backup_time_st${id}"
     CLOUD_PATH_FILE="/root/.st${id}_cloud_path"
     ACTIVE_REMOTE_FILE="/root/.st${id}_active_remote"
+    LOCAL_RETENTION_FILE="/root/.st${id}_local_keep_days"
     NOTE_FILE="/root/.st${id}_note"
     CLOUD_PATH="SillyTavern_${id}_Backups"
     CONFIG_FILE="$ST_DIR/config.yaml"
@@ -243,11 +256,12 @@ migrate_legacy_instance1() {
     fi
 
     # 标记文件
-    [ -f /root/.last_backup_time ] && mv /root/.last_backup_time /root/.last_backup_time_st1
-    [ -f /root/.st_cloud_path ]    && mv /root/.st_cloud_path /root/.st1_cloud_path
-    [ -f /root/.st_active_remote ] && mv /root/.st_active_remote /root/.st1_active_remote
-    [ -f /root/.st_note ]          && mv /root/.st_note /root/.st1_note
-    [ -f /etc/caddy/.st_domain ]   && mv /etc/caddy/.st_domain /etc/caddy/.st1_domain
+    [ -f /root/.last_backup_time ]   && mv /root/.last_backup_time /root/.last_backup_time_st1
+    [ -f /root/.st_cloud_path ]      && mv /root/.st_cloud_path /root/.st1_cloud_path
+    [ -f /root/.st_active_remote ]   && mv /root/.st_active_remote /root/.st1_active_remote
+    [ -f /root/.st_local_keep_days ] && mv /root/.st_local_keep_days /root/.st1_local_keep_days
+    [ -f /root/.st_note ]            && mv /root/.st_note /root/.st1_note
+    [ -f /etc/caddy/.st_domain ]     && mv /etc/caddy/.st_domain /etc/caddy/.st1_domain
 
     # 迁移 rclone remote: st-gdrive -> st1-gdrive, st-onedrive -> st1-onedrive
     if command -v rclone &> /dev/null; then
@@ -273,14 +287,17 @@ migrate_legacy_instance1() {
         sed -i -E 's/^st-(gdrive|onedrive)$/st1-\1/' /root/.st1_active_remote
     fi
 
-    # 定时任务迁移：st.service -> st1.service，旧版无编号 --cloud-backup -> $ST_BIN --cloud-backup 1
+    # 定时任务迁移：st.service -> st1.service，旧版无编号 --cloud-backup / --local-backup -> $ST_BIN --*-backup 1
     local old_cron
     if old_cron=$(crontab -l 2>/dev/null) && [ -n "$old_cron" ]; then
-        local has_cb1=0
+        local has_cb1=0 has_lb1=0
         if printf '%s\n' "$old_cron" | awk '$0 !~ /^[[:space:]]*#/ && $0 ~ /--cloud-backup[ \t]+1[ \t]*$/ { found=1 } END { exit !found }'; then
             has_cb1=1
         fi
-        printf '%s\n' "$old_cron" | awk -v st_bin="$ST_BIN" -v has_cb1="$has_cb1" '
+        if printf '%s\n' "$old_cron" | awk '$0 !~ /^[[:space:]]*#/ && $0 ~ /--local-backup[ \t]+1[ \t]*$/ { found=1 } END { exit !found }'; then
+            has_lb1=1
+        fi
+        printf '%s\n' "$old_cron" | awk -v st_bin="$ST_BIN" -v has_cb1="$has_cb1" -v has_lb1="$has_lb1" '
             /^[[:space:]]*#/ { print; next }
             {
                 if ($0 ~ /systemctl[[:space:]]+restart[[:space:]]+st\.service([[:space:]]|$)/) {
@@ -297,6 +314,19 @@ migrate_legacy_instance1() {
                     if (NF >= 6) {
                         print $1, $2, $3, $4, $5, st_bin " --cloud-backup 1"
                         has_cb1 = 1
+                        next
+                    }
+                }
+                if ($0 ~ /--local-backup[ \t]*$/) {
+                    if (has_lb1 == 1) { next }
+                    if ($1 ~ /^@/ && NF >= 3) {
+                        print $1, st_bin " --local-backup 1"
+                        has_lb1 = 1
+                        next
+                    }
+                    if (NF >= 6) {
+                        print $1, $2, $3, $4, $5, st_bin " --local-backup 1"
+                        has_lb1 = 1
                         next
                     }
                 }
@@ -493,6 +523,20 @@ local_to_bj_hour() {
     echo "$((10#$result))"
 }
 
+cron_line_to_bj_hour() {
+    local cline="$1"
+    local f1 f2
+    f1=$(echo "$cline" | awk '{print $1}')
+    f2=$(echo "$cline" | awk '{print $2}')
+    if [[ "$f1" == @* ]]; then
+        local_to_bj_hour 0
+    elif [[ "$f2" =~ ^[0-9]+$ ]] && [ "$((10#$f2))" -le 23 ]; then
+        local_to_bj_hour "$f2"
+    else
+        echo "4"
+    fi
+}
+
 check_status() {
     systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null
 }
@@ -618,8 +662,8 @@ update_config_auth() {
     ' "$CONFIG_FILE"
 }
 
-# --- 云备份 cron 条目管理（按 "--cloud-backup N" 尾部标记匹配）---
-# 注意：无编号的 "--cloud-backup" 条目属于单实例 st 版，本脚本一律不碰
+# --- 云备份与本地定时备份 cron 条目管理（按 "--cloud-backup N" / "--local-backup N" 尾部标记匹配）---
+# 注意：无编号的 "--cloud-backup" / "--local-backup" 条目属于单实例 st 版，本脚本一律不碰
 get_cloud_cron_line() {
     local n="$1"
     crontab -l 2>/dev/null | awk -v n="$n" '
@@ -635,6 +679,39 @@ clean_cloud_cron() {
         $0 !~ /^[[:space:]]*#/ && $0 ~ ("--cloud-backup[ \t]+" n "[ \t]*$") { next }
         { print }
     ' | crontab - 2>/dev/null
+}
+
+get_local_cron_line() {
+    local n="$1"
+    crontab -l 2>/dev/null | awk -v n="$n" '
+        $0 !~ /^[[:space:]]*#/ && $0 ~ ("--local-backup[ \t]+" n "[ \t]*$") { print; exit }
+    '
+}
+
+clean_local_cron() {
+    local n="$1"
+    local existing
+    existing=$(crontab -l 2>/dev/null) || return 0
+    printf '%s\n' "$existing" | awk -v n="$n" '
+        $0 !~ /^[[:space:]]*#/ && $0 ~ ("--local-backup[ \t]+" n "[ \t]*$") { next }
+        { print }
+    ' | crontab - 2>/dev/null
+}
+
+get_local_keep_days() {
+    local days="$DEFAULT_LOCAL_KEEP_DAYS"
+    local rfile="${LOCAL_RETENTION_FILE:-/root/.st${CURRENT_INSTANCE}_local_keep_days}"
+    if [ -r "$rfile" ]; then
+        local raw_d=""
+        raw_d=$(tr -d '\r\n[:space:]' < "$rfile" 2>/dev/null)
+        if [[ "$raw_d" =~ ^[0-9]+$ ]]; then
+            raw_d=$((10#$raw_d))
+            if [ "$raw_d" -ge 1 ] && [ "$raw_d" -le "$MAX_LOCAL_KEEP_DAYS" ]; then
+                days="$raw_d"
+            fi
+        fi
+    fi
+    echo "$days"
 }
 
 # --- 端口冲突检测（其它 stx 实例 + 单实例 st 版 + ss 实时监听端口）---
@@ -1387,57 +1464,107 @@ pack_user_data() {
     fi
 }
 
-# 计算 YYYYMMDD 往前推 6 天（含当天共 7 个自然日窗口，UTC 正午锚定彻底规避夏令时与时区语法歧义）
-ymd_window_7d_cutoff() {
+# 计算 YYYYMMDD 往前推 (N-1) 天（含当天共 N 个自然日窗口，UTC 正午锚定彻底规避夏令时与时区语法歧义）
+ymd_window_nd_cutoff() {
     local ref_ymd="$1"
+    local days="${2:-7}"
+    if [[ "$days" =~ ^[0-9]+$ ]]; then
+        days=$((10#$days))
+    else
+        days=7
+    fi
+    [ "$days" -lt 1 ] && days=1
     local ref_epoch
     ref_epoch=$(date -u -d "${ref_ymd:0:4}-${ref_ymd:4:2}-${ref_ymd:6:2} 12:00:00" "+%s" 2>/dev/null) || return 1
     [ -n "$ref_epoch" ] || return 1
-    date -u -d "@$((ref_epoch - 6 * 86400))" "+%Y%m%d" 2>/dev/null
+    date -u -d "@$((ref_epoch - (days - 1) * 86400))" "+%Y%m%d" 2>/dev/null
 }
 
-# --- 本地备份滚动清理（仅清理 AUTO 与 CLOUD，手动备份永不删除）---
+# 计算 YYYYMMDD 往前推 6 天（含当天共 7 个自然日窗口）
+ymd_window_7d_cutoff() {
+    ymd_window_nd_cutoff "$1" 7
+}
+
+# --- 本地备份滚动清理（仅清理 AUTO、LOCAL 与 CLOUD，手动备份与云端下载包永不删除）---
+# - LOCAL: 同日重复包仅保留最新 1 份，并按自定义天数（默认 7 天，可设 1~365 天）保留自然日窗口
 # - CLOUD: 同日重复包仅保留最新 1 份，并保留最近 7 天存档（如 31 号保留 25~31 号）
-# - AUTO: 保留最近 7 份升级/重装/切版本前的自动快照
+# - AUTO:  保留最近 7 份升级/重装/恢复/切版本前的自动快照
 cleanup_old_backups() {
     local type="$1"
+    local custom_days="${2:-}"
     local max=7
+    LOCAL_CLEAN_SUMMARY=""
     [ -d "$BACKUP_DIR" ] || return 0
 
-    if [ "$type" == "CLOUD" ]; then
-        local cloud_files=()
-        mapfile -t cloud_files < <(
-            find "$BACKUP_DIR" -maxdepth 1 -type f -name "ST${CURRENT_INSTANCE}_Backup_*_CLOUD.tar.gz" -printf '%f\n' 2>/dev/null | \
+    if [ "$type" == "CLOUD" ] || [ "$type" == "LOCAL" ]; then
+        local keep_days=7
+        if [ "$type" == "LOCAL" ]; then
+            if [[ "$custom_days" =~ ^[0-9]+$ ]] && [ "$((10#$custom_days))" -ge 1 ] && [ "$((10#$custom_days))" -le "$MAX_LOCAL_KEEP_DAYS" ]; then
+                keep_days=$((10#$custom_days))
+            else
+                keep_days=$(get_local_keep_days)
+            fi
+        fi
+
+        local sched_files=()
+        mapfile -t sched_files < <(
+            find "$BACKUP_DIR" -maxdepth 1 -type f -name "ST${CURRENT_INSTANCE}_Backup_*_${type}.tar.gz" -printf '%f\n' 2>/dev/null | \
+            grep -E "^ST${CURRENT_INSTANCE}_Backup_[0-9]{8}_[0-9]{4}_${type}\.tar\.gz$" | \
             LC_ALL=C sort -r
         )
-        [ ${#cloud_files[@]} -eq 0 ] && return 0
+        if [ ${#sched_files[@]} -eq 0 ]; then
+            [ "$type" == "LOCAL" ] && LOCAL_CLEAN_SUMMARY="当前无本地定时备份包"
+            return 0
+        fi
 
         local newest_ymd="" cutoff_ymd=""
-        if [[ "${cloud_files[0]}" =~ ^ST${CURRENT_INSTANCE}_Backup_([0-9]{8})_[0-9]{4}_CLOUD\.tar\.gz$ ]]; then
+        if [[ "${sched_files[0]}" =~ ^ST${CURRENT_INSTANCE}_Backup_([0-9]{8})_[0-9]{4}_${type}\.tar\.gz$ ]]; then
             newest_ymd="${BASH_REMATCH[1]}"
-            cutoff_ymd=$(ymd_window_7d_cutoff "$newest_ymd")
+            cutoff_ymd=$(ymd_window_nd_cutoff "$newest_ymd" "$keep_days")
         fi
 
         local -A seen_local_day=()
-        local kept_days=0 fname ymd
-        for fname in "${cloud_files[@]}"; do
-            if [[ "$fname" =~ ^ST${CURRENT_INSTANCE}_Backup_([0-9]{8})_[0-9]{4}_CLOUD\.tar\.gz$ ]]; then
+        local kept_days=0 kept_count=0 del_count=0 fname ymd
+        for fname in "${sched_files[@]}"; do
+            if [[ "$fname" =~ ^ST${CURRENT_INSTANCE}_Backup_([0-9]{8})_[0-9]{4}_${type}\.tar\.gz$ ]]; then
                 ymd="${BASH_REMATCH[1]}"
                 if [ -n "${seen_local_day[$ymd]+x}" ]; then
+                    if [ -n "${PROTECT_BACKUP_FILE:-}" ] && [ "$BACKUP_DIR/$fname" == "$PROTECT_BACKUP_FILE" ]; then
+                        ((++kept_count))
+                        continue
+                    fi
                     rm -f "$BACKUP_DIR/$fname"
+                    ((++del_count))
                     continue
                 fi
                 seen_local_day["$ymd"]=1
                 ((++kept_days))
                 if [ -n "$cutoff_ymd" ]; then
                     if [ "$ymd" -lt "$cutoff_ymd" ]; then
-                        rm -f "$BACKUP_DIR/$fname"
+                        if [ -n "${PROTECT_BACKUP_FILE:-}" ] && [ "$BACKUP_DIR/$fname" == "$PROTECT_BACKUP_FILE" ]; then
+                            ((++kept_count))
+                        else
+                            rm -f "$BACKUP_DIR/$fname"
+                            ((++del_count))
+                        fi
+                    else
+                        ((++kept_count))
                     fi
-                elif [ "$kept_days" -gt "$max" ]; then
-                    rm -f "$BACKUP_DIR/$fname"
+                elif [ "$kept_days" -gt "$keep_days" ]; then
+                    if [ -n "${PROTECT_BACKUP_FILE:-}" ] && [ "$BACKUP_DIR/$fname" == "$PROTECT_BACKUP_FILE" ]; then
+                        ((++kept_count))
+                    else
+                        rm -f "$BACKUP_DIR/$fname"
+                        ((++del_count))
+                    fi
+                else
+                    ((++kept_count))
                 fi
             fi
         done
+        if [ "$type" == "LOCAL" ]; then
+            LOCAL_CLEAN_SUMMARY="清理超期/重复本地包 ${del_count} 份，保留近 ${keep_days} 日存档 ${kept_count} 份"
+        fi
         return 0
     fi
 
@@ -1534,6 +1661,339 @@ perform_scp_upload() {
     ssh -p "$remote_port" "${remote_user}@${remote_host}" "$remote_mkdir_cmd" 2>/dev/null
     scp -P "$remote_port" "$file" "${scp_target}:${remote_path}/" && \
         success "上传完成" || error "上传失败"
+}
+
+# =================================================================
+# 纯本地定时备份管理（免云盘 / 自定义保留天数）
+# =================================================================
+
+log_local_backup() {
+    local msg="$1"
+    mkdir -p "$BACKUP_DIR"
+    local ts
+    ts=$(TZ="$BJ_TZ" date "+%Y-%m-%d %H:%M:%S")
+    echo "[$ts] $msg" >> "$LOCAL_LOG_FILE"
+    if [ -f "$LOCAL_LOG_FILE" ] && [ "$(wc -l < "$LOCAL_LOG_FILE")" -gt 200 ]; then
+        local tmp_log
+        tmp_log=$(tail -n 200 "$LOCAL_LOG_FILE")
+        printf '%s\n' "$tmp_log" > "$LOCAL_LOG_FILE"
+    fi
+}
+
+# 将实例原有的本地 _CLOUD.tar.gz 归档平滑纳管为 _LOCAL.tar.gz，以便随自定义保留天数自然滚动清理
+adopt_local_cloud_backups() {
+    [ -d "$BACKUP_DIR" ] || return 0
+    local adopted=0 cf base target_lf
+    for cf in "$BACKUP_DIR"/ST"${CURRENT_INSTANCE}"_Backup_*_CLOUD.tar.gz; do
+        [ -f "$cf" ] || continue
+        base=$(basename "$cf")
+        if [[ "$base" =~ ^(ST${CURRENT_INSTANCE}_Backup_[0-9]{8}_[0-9]{4})_CLOUD\.tar\.gz$ ]]; then
+            target_lf="$BACKUP_DIR/${BASH_REMATCH[1]}_LOCAL.tar.gz"
+            if [ -f "$target_lf" ]; then
+                rm -f "$cf"
+            else
+                mv -f "$cf" "$target_lf"
+            fi
+            ((++adopted))
+        fi
+    done
+    if [ "$adopted" -gt 0 ]; then
+        cleanup_old_backups "LOCAL"
+        info "已将本实例原有的 ${adopted} 份本地 _CLOUD 包纳管为本地定时包（${LOCAL_CLEAN_SUMMARY}）"
+    fi
+    return 0
+}
+
+# 执行单次纯本地定时备份（$1: 1=cron 静默模式, 0=菜单交互测试模式）
+run_local_backup_job() {
+    local quiet="${1:-1}"
+    mkdir -p "$BACKUP_DIR"
+
+    if ! has_user_data; then
+        log_local_backup "[SKIP] 实例 $CURRENT_INSTANCE 未检测到有效用户数据 ($ST_DIR/data)"
+        [ "$quiet" -eq 0 ] && error "未检测到有效用户数据: $ST_DIR/data"
+        return 1
+    fi
+
+    local lb_bname full_pkg
+    lb_bname="ST${CURRENT_INSTANCE}_Backup_$(TZ="$BJ_TZ" date +%Y%m%d_%H%M)_LOCAL.tar.gz"
+    full_pkg="$BACKUP_DIR/$lb_bname"
+    [ "$quiet" -eq 0 ] && info "正在打包: $lb_bname ..."
+
+    if ! pack_user_data "$full_pkg"; then
+        log_local_backup "[ERR] 本地打包失败 ($lb_bname): $PACK_LAST_ERR"
+        [ "$quiet" -eq 0 ] && error "打包失败: $PACK_LAST_ERR"
+        return 1
+    fi
+
+    local pkg_size note=""
+    pkg_size=$(du -h "$full_pkg" 2>/dev/null | cut -f1)
+    [ "$PACK_WARN" -eq 1 ] && note=" (打包期间有在线聊天写入，已容错校验通过)"
+
+    cleanup_old_backups "LOCAL"
+    cleanup_old_backups "AUTO"
+    log_local_backup "[OK] 本地备份完成: $lb_bname ($pkg_size)${note} | ${LOCAL_CLEAN_SUMMARY}"
+    [ "$quiet" -eq 0 ] && success "本地定时备份完成: $lb_bname ($pkg_size)${note} | ${LOCAL_CLEAN_SUMMARY}"
+    return 0
+}
+
+local_backup_menu() {
+    while true; do
+        clear
+        local keep_days local_cron_line cloud_cron_line local_pkg_count=0
+        keep_days=$(get_local_keep_days)
+        local_cron_line=$(get_local_cron_line "$CURRENT_INSTANCE")
+        cloud_cron_line=$(get_cloud_cron_line "$CURRENT_INSTANCE")
+        if [ -d "$BACKUP_DIR" ]; then
+            local_pkg_count=$(find "$BACKUP_DIR" -maxdepth 1 -type f -name "ST${CURRENT_INSTANCE}_Backup_*_LOCAL.tar.gz" 2>/dev/null | wc -l)
+        fi
+
+        echo -e "=============================================================="
+        echo -e "   纯本地定时备份设置 [实例 $CURRENT_INSTANCE] (免云盘)"
+        echo -e "=============================================================="
+        echo -e "备份目录: ${CYAN}$BACKUP_DIR${NC} (当前本地定时包: ${local_pkg_count} 份)"
+        echo -e "保留规则: ${CYAN}保留最近 ${keep_days} 天本地定时存档${NC} (同日多次仅留最新 1 份；手动包与下载包永不删除)"
+
+        if [ -n "$local_cron_line" ]; then
+            local lt_bj
+            lt_bj=$(cron_line_to_bj_hour "$local_cron_line")
+            echo -e "本地定时: ${GREEN}● 已启用 — 每天 ${lt_bj}:00 (北京时间) 自动打包${NC}"
+        else
+            echo -e "本地定时: ${RED}✗ 未启用${NC}"
+        fi
+
+        if [ -n "$cloud_cron_line" ]; then
+            local ct_bj_hdr
+            ct_bj_hdr=$(cron_line_to_bj_hour "$cloud_cron_line")
+            echo -e "云端定时: ${YELLOW}● 当前仍开启着定时云备份 (每天 ${ct_bj_hdr}:00 北京时间)${NC}"
+            echo -e "${YELLOW}  提示: 若云盘授权已过期暂不重授，可选 [4] 或 [7] 一键转为纯本地定时备份${NC}"
+        fi
+
+        if [ -f "$LOCAL_LOG_FILE" ]; then
+            local last_llog
+            last_llog=$(tail -n 1 "$LOCAL_LOG_FILE")
+            [ -n "$last_llog" ] && echo -e "最近执行: ${YELLOW}${last_llog}${NC}"
+        fi
+
+        echo -e "--------------------------------------------------------------"
+        echo -e "  1. 开启 / 修改每日备份时间 (北京时间)"
+        echo -e "  2. 修改本地保留天数 (当前: ${keep_days} 天，可设 1~${MAX_LOCAL_KEEP_DAYS} 天)"
+        echo -e "  3. 关闭本地定时备份"
+        echo -e "  4. 一键将本实例「定时云备份」转为「纯本地定时备份」"
+        echo -e "  5. 立即执行一次本地定时备份"
+        echo -e "  6. 查看本地定时备份日志"
+        echo -e "  7. 批量将多个实例的「定时云备份」转为「纯本地定时备份」"
+        echo -e "--------------------------------------------------------------"
+        echo -e "  0. 返回上级"
+        echo -e "=============================================================="
+        echo ""
+        local lopt=""
+        read -p " 请选择: " lopt
+
+        case "$lopt" in
+            1)
+                check_dependencies
+                local h=""
+                read -p "每天自动备份小时 (0-23, 北京时间, 直接回车取消): " h
+                if [ -z "$h" ]; then
+                    info "已取消"
+                else
+                    [[ "$h" =~ ^[0-9]+$ ]] && h=$((10#$h))
+                    if [[ "$h" =~ ^[0-9]+$ ]] && [ "$h" -ge 0 ] && [ "$h" -le 23 ]; then
+                        local h_local local_cron_cmd
+                        h_local=$(bj_to_local_hour "$h")
+                        local_cron_cmd="$ST_BIN --local-backup $CURRENT_INSTANCE"
+                        clean_local_cron "$CURRENT_INSTANCE"
+                        (crontab -l 2>/dev/null; echo "0 $h_local * * * $local_cron_cmd") | crontab -
+                        success "已设置: 每天 ${h}:00 (北京时间) 自动本地备份（保留最近 $(get_local_keep_days) 天）"
+                        if [ -n "$(get_cloud_cron_line "$CURRENT_INSTANCE")" ]; then
+                            local sw_ans=""
+                            read -p "检测到本实例还开着「定时云备份」，是否关闭定时云备份并纳管已有本地包? [Y/n] (默认 Y): " sw_ans
+                            if [[ ! "$sw_ans" =~ ^[nN]$ ]]; then
+                                clean_cloud_cron "$CURRENT_INSTANCE"
+                                adopt_local_cloud_backups
+                                success "已关闭本实例定时云备份（原 rclone 网盘配置已保留，日后重授可随时恢复）"
+                            fi
+                        fi
+                    else
+                        error "无效输入（请输入 0-23 之间的整数）"
+                    fi
+                fi
+                ;;
+            2)
+                local new_days=""
+                read -p "请输入本地定时备份保留天数 [1-${MAX_LOCAL_KEEP_DAYS}, 当前 ${keep_days}, 直接回车取消]: " new_days
+                if [ -z "$new_days" ]; then
+                    info "已取消"
+                elif ! [[ "$new_days" =~ ^[0-9]+$ ]]; then
+                    error "无效输入，请输入正整数"
+                else
+                    new_days=$((10#$new_days))
+                    if [ "$new_days" -lt 1 ] || [ "$new_days" -gt "$MAX_LOCAL_KEEP_DAYS" ]; then
+                        error "超出范围，请输入 1 ~ ${MAX_LOCAL_KEEP_DAYS} 之间的天数"
+                    else
+                        echo "$new_days" > "$LOCAL_RETENTION_FILE"
+                        cleanup_old_backups "LOCAL" "$new_days"
+                        success "本地保留天数已设为 ${new_days} 天（${LOCAL_CLEAN_SUMMARY}）"
+                    fi
+                fi
+                ;;
+            3)
+                if [ -z "$(get_local_cron_line "$CURRENT_INSTANCE")" ]; then
+                    warn "当前实例未启用本地定时备份"
+                else
+                    clean_local_cron "$CURRENT_INSTANCE"
+                    success "已关闭本地定时备份（已有本地备份文件不会删除）"
+                fi
+                ;;
+            4)
+                check_dependencies
+                local cur_cc
+                cur_cc=$(get_cloud_cron_line "$CURRENT_INSTANCE")
+                if [ -z "$cur_cc" ]; then
+                    local leftover_c=0
+                    if [ -d "$BACKUP_DIR" ]; then
+                        leftover_c=$(find "$BACKUP_DIR" -maxdepth 1 -type f -name "ST${CURRENT_INSTANCE}_Backup_*_CLOUD.tar.gz" 2>/dev/null | wc -l)
+                    fi
+                    warn "当前实例未开启定时云备份"
+                    if [ "$leftover_c" -gt 0 ]; then
+                        local ad_ans=""
+                        read -p "检测到本地有 ${leftover_c} 份旧的 _CLOUD 备份包，是否纳管为本地定时包? [Y/n] (默认 Y): " ad_ans
+                        if [[ ! "$ad_ans" =~ ^[nN]$ ]]; then
+                            adopt_local_cloud_backups
+                        fi
+                    else
+                        info "如需直接开启纯本地定时备份，请选择选项 [1]"
+                    fi
+                else
+                    local cc_bj_h target_h_local ask_days=""
+                    cc_bj_h=$(cron_line_to_bj_hour "$cur_cc")
+                    echo -e "将把实例 ${CURRENT_INSTANCE} 从「定时云备份」切换为「纯本地定时备份」："
+                    echo -e "  • 自动备份时间: 沿用 ${GREEN}每天 ${cc_bj_h}:00 (北京时间)${NC}"
+                    echo -e "  • 原云盘配置项: ${CYAN}保留不删${NC}（仅关闭每日云上传定时任务，不再产生过期报错）"
+                    read -p "设置本地保留天数 [1-${MAX_LOCAL_KEEP_DAYS}, 直接回车保持 ${keep_days} 天]: " ask_days
+                    local days_valid=1
+                    if [ -n "$ask_days" ]; then
+                        if [[ "$ask_days" =~ ^[0-9]+$ ]] && [ "$((10#$ask_days))" -ge 1 ] && [ "$((10#$ask_days))" -le "$MAX_LOCAL_KEEP_DAYS" ]; then
+                            keep_days=$((10#$ask_days))
+                            echo "$keep_days" > "$LOCAL_RETENTION_FILE"
+                        else
+                            error "无效的保留天数，已取消切换"
+                            days_valid=0
+                        fi
+                    fi
+                    if [ $days_valid -eq 1 ]; then
+                        target_h_local=$(bj_to_local_hour "$cc_bj_h")
+                        clean_cloud_cron "$CURRENT_INSTANCE"
+                        clean_local_cron "$CURRENT_INSTANCE"
+                        (crontab -l 2>/dev/null; echo "0 $target_h_local * * * $ST_BIN --local-backup $CURRENT_INSTANCE") | crontab -
+                        adopt_local_cloud_backups
+                        success "已切换为纯本地定时备份：每天 ${cc_bj_h}:00 (北京时间)，保留最近 ${keep_days} 天"
+                    fi
+                fi
+                ;;
+            5)
+                run_local_backup_job 0
+                ;;
+            6)
+                echo -e "--------------------------------------------------------------"
+                if [ -f "$LOCAL_LOG_FILE" ]; then
+                    tail -n 30 "$LOCAL_LOG_FILE"
+                else
+                    warn "尚无本地定时备份日志记录"
+                fi
+                echo -e "--------------------------------------------------------------"
+                ;;
+            7)
+                check_dependencies
+                local saved_inst="$CURRENT_INSTANCE"
+                local -a cc_insts=()
+                local -A cc_bj_map=()
+                local idx_i cline cb_h inote iremote
+                echo -e "--------------------------------------------------------------"
+                echo -e "当前开启了「定时云备份」的实例列表:"
+                for idx_i in $(seq 1 "$MAX_INSTANCES"); do
+                    cline=$(get_cloud_cron_line "$idx_i")
+                    [ -z "$cline" ] && continue
+                    load_instance "$idx_i"
+                    cb_h=$(cron_line_to_bj_hour "$cline")
+                    cc_insts+=("$idx_i")
+                    cc_bj_map["$idx_i"]="$cb_h"
+                    inote=$(get_instance_note)
+                    iremote=$(get_rclone_remote)
+                    echo -e "  [${idx_i}] 实例 ${idx_i}${inote:+ (${inote})} — 每天 ${cb_h}:00 (北京时间) | 云盘: ${iremote:-未配置}"
+                done
+                load_instance "$saved_inst"
+                echo -e "--------------------------------------------------------------"
+                if [ ${#cc_insts[@]} -eq 0 ]; then
+                    warn "本机当前没有任何实例开启定时云备份"
+                else
+                    local batch_sel=""
+                    read -p "输入要转为纯本地备份的实例号 (空格或逗号分隔，如 1 3 4；输入 all 全部转换；回车取消): " batch_sel
+                    if [ -z "$batch_sel" ]; then
+                        info "已取消"
+                    else
+                        local -a target_ids=()
+                        local -A picked=()
+                        local parse_ok=1 tok norm_id allowed_hit k
+                        if [ "${batch_sel,,}" == "all" ]; then
+                            target_ids=("${cc_insts[@]}")
+                        else
+                            batch_sel="${batch_sel//,/ }"
+                            for tok in $batch_sel; do
+                                if ! [[ "$tok" =~ ^[0-9]+$ ]]; then
+                                    error "无效实例编号: $tok"
+                                    parse_ok=0; break
+                                fi
+                                norm_id=$((10#$tok))
+                                allowed_hit=0
+                                for k in "${cc_insts[@]}"; do
+                                    [ "$k" == "$norm_id" ] && { allowed_hit=1; break; }
+                                done
+                                if [ $allowed_hit -eq 0 ]; then
+                                    error "实例 $norm_id 当前未开启定时云备份，无法在此批量转换"
+                                    parse_ok=0; break
+                                fi
+                                if [ -z "${picked[$norm_id]+x}" ]; then
+                                    picked["$norm_id"]=1
+                                    target_ids+=("$norm_id")
+                                fi
+                            done
+                        fi
+                        if [ $parse_ok -eq 1 ] && [ ${#target_ids[@]} -gt 0 ]; then
+                            local batch_days="" days_ok=1
+                            read -p "统一设置这些实例的本地保留天数 [1-${MAX_LOCAL_KEEP_DAYS}, 直接回车保持各实例当前设置(默认 ${DEFAULT_LOCAL_KEEP_DAYS} 天)]: " batch_days
+                            if [ -n "$batch_days" ]; then
+                                if [[ "$batch_days" =~ ^[0-9]+$ ]] && [ "$((10#$batch_days))" -ge 1 ] && [ "$((10#$batch_days))" -le "$MAX_LOCAL_KEEP_DAYS" ]; then
+                                    batch_days=$((10#$batch_days))
+                                else
+                                    error "无效的保留天数，已取消批量转换"
+                                    days_ok=0
+                                fi
+                            fi
+                            if [ $days_ok -eq 1 ]; then
+                                local tid th_bj th_loc
+                                for tid in "${target_ids[@]}"; do
+                                    load_instance "$tid"
+                                    [ -n "$batch_days" ] && echo "$batch_days" > "$LOCAL_RETENTION_FILE"
+                                    th_bj="${cc_bj_map[$tid]}"
+                                    th_loc=$(bj_to_local_hour "$th_bj")
+                                    clean_cloud_cron "$tid"
+                                    clean_local_cron "$tid"
+                                    (crontab -l 2>/dev/null; echo "0 $th_loc * * * $ST_BIN --local-backup $tid") | crontab -
+                                    adopt_local_cloud_backups
+                                    success "实例 ${tid} 已转为纯本地定时备份（每天 ${th_bj}:00 北京时间，保留 $(get_local_keep_days) 天）"
+                                done
+                                load_instance "$saved_inst"
+                            fi
+                        fi
+                    fi
+                fi
+                ;;
+            0) return ;;
+        esac
+        read -p "按回车继续..."
+    done
 }
 
 # =================================================================
@@ -2094,6 +2554,7 @@ cloud_menu() {
                         local remote_fname="${cloud_files[$fidx]}"
                         local dl_base="${remote_fname%.tar.gz}"
                         dl_base="${dl_base%_CLOUD}"
+                        dl_base="${dl_base%_LOCAL}"
                         dl_base="${dl_base%_AUTO}"
                         dl_base="${dl_base%_DOWNLOADED}"
                         local local_fname
@@ -2143,6 +2604,14 @@ cloud_menu() {
                                clean_cloud_cron "$CURRENT_INSTANCE"
                                (crontab -l 2>/dev/null; echo "0 $h_local * * * $cloud_cron_cmd") | crontab -
                                success "已设置: 每天 ${h}:00 (北京时间) 自动备份上传"
+                               if [ -n "$(get_local_cron_line "$CURRENT_INSTANCE")" ]; then
+                                   local close_lb=""
+                                   read -p "检测到本实例开启了「纯本地定时备份」，定时云备份已含每日自动本地打包，是否关闭重复的纯本地定时任务? [Y/n] (默认 Y): " close_lb
+                                   if [[ ! "$close_lb" =~ ^[nN]$ ]]; then
+                                       clean_local_cron "$CURRENT_INSTANCE"
+                                       info "已同步关闭纯本地定时备份任务"
+                                   fi
+                               fi
                            else error "无效输入"; fi ;;
                         2) clean_cloud_cron "$CURRENT_INSTANCE"
                            success "已关闭自动上传" ;;
@@ -2158,6 +2627,14 @@ cloud_menu() {
                             clean_cloud_cron "$CURRENT_INSTANCE"
                             (crontab -l 2>/dev/null; echo "0 $h_local * * * $cloud_cron_cmd") | crontab -
                             success "已设置: 每天 ${h}:00 (北京时间) 自动备份上传"
+                            if [ -n "$(get_local_cron_line "$CURRENT_INSTANCE")" ]; then
+                                local close_lb=""
+                                read -p "检测到本实例开启了「纯本地定时备份」，定时云备份已含每日自动本地打包，是否关闭重复的纯本地定时任务? [Y/n] (默认 Y): " close_lb
+                                if [[ ! "$close_lb" =~ ^[nN]$ ]]; then
+                                    clean_local_cron "$CURRENT_INSTANCE"
+                                    info "已同步关闭纯本地定时备份任务"
+                                fi
+                            fi
                         else
                             error "无效输入"
                         fi
@@ -2299,6 +2776,7 @@ data_menu() {
                 f_time=$(TZ="$BJ_TZ" date -r "$file" "+%Y-%m-%d %H:%M")
                 mark=""
                 [[ "$f_name" == *_AUTO.tar.gz ]] && mark="（自动备份）"
+                [[ "$f_name" == *_LOCAL.tar.gz ]] && mark="（本地定时备份）"
                 [[ "$f_name" == *_CLOUD.tar.gz ]] && mark="（定时云备份）"
                 [[ "$f_name" == *_DOWNLOADED.tar.gz ]] && mark="（云端下载）"
                 echo -e "  $((i+2)). $f_name"
@@ -2307,13 +2785,31 @@ data_menu() {
                 ((++i))
             done
         fi
+        local dm_keep dm_lc dm_cc dm_local_badge dm_cloud_badge=""
+        dm_keep=$(get_local_keep_days)
+        dm_lc=$(get_local_cron_line "$CURRENT_INSTANCE")
+        dm_cc=$(get_cloud_cron_line "$CURRENT_INSTANCE")
+        if [ -n "$dm_lc" ]; then
+            local dm_lh
+            dm_lh=$(cron_line_to_bj_hour "$dm_lc")
+            dm_local_badge="${GREEN}[已开启: 每天 ${dm_lh}:00 | 保留 ${dm_keep} 天]${NC}"
+        else
+            dm_local_badge="${YELLOW}[未启用 | 保留 ${dm_keep} 天]${NC}"
+        fi
+        if [ -n "$dm_cc" ]; then
+            local dm_ch
+            dm_ch=$(cron_line_to_bj_hour "$dm_cc")
+            dm_cloud_badge=" ${GREEN}[定时上传: 每天 ${dm_ch}:00]${NC}"
+        fi
         echo -e "  0. 返回主菜单"
         echo -e "--------------------------------------------------------------"
-        echo -e "  c. ☁ 云端备份管理"
+        echo -e "  l. ⏱ 本地定时备份设置 (免云盘/自定义天数) ${dm_local_badge}"
+        echo -e "  c. ☁ 云端备份管理${dm_cloud_badge}"
         echo -e "=============================================================="
         echo ""
         read -p " 请选择: " choice
         if [ "$choice" == "0" ]; then return; fi
+        if [ "$choice" == "l" ] || [ "$choice" == "L" ]; then local_backup_menu; continue; fi
         if [ "$choice" == "c" ] || [ "$choice" == "C" ]; then cloud_menu; continue; fi
         if [ "$choice" == "1" ]; then
             if has_user_data; then
@@ -2408,7 +2904,7 @@ calibrate_timezone_shanghai() {
             if [[ "$line" =~ ^0[[:space:]]+([0-9]+)[[:space:]]+\*[[:space:]]+\*[[:space:]]+\*[[:space:]]+(.*)$ ]]; then
                 h="${BASH_REMATCH[1]}"
                 rest="${BASH_REMATCH[2]}"
-                if [[ "$rest" =~ (systemctl[[:space:]]+restart[[:space:]]+st[0-9]*\.service|--cloud-backup([[:space:]]+[0-9]+)?)[[:space:]]*$ ]]; then
+                if [[ "$rest" =~ (systemctl[[:space:]]+restart[[:space:]]+st[0-9]*\.service|--(cloud|local)-backup([[:space:]]+[0-9]+)?)[[:space:]]*$ ]]; then
                     bj_h=$(local_to_bj_hour "$h")
                     line="0 $bj_h * * * $rest"
                     ((++converted))
@@ -3068,12 +3564,13 @@ instance_menu() {
                     rm -f "$CADDY_DOMAIN_FILE"
                 fi
 
-                # 移除定时任务（重启 + 云备份）
+                # 移除定时任务（重启 + 云备份 + 本地定时备份）
                 local restart_cron="systemctl restart $SERVICE_NAME"
                 if crontab -l >/dev/null 2>&1; then
                     crontab -l 2>/dev/null | grep -vF "$restart_cron" | crontab - 2>/dev/null
                 fi
                 clean_cloud_cron "$sel"
+                clean_local_cron "$sel"
 
                 # 移除本实例的 rclone remote
                 if command -v rclone &> /dev/null; then
@@ -3087,7 +3584,7 @@ instance_menu() {
                 fi
 
                 # 移除标记与备注文件
-                rm -f "$LAST_BACKUP_FILE" "$CLOUD_PATH_FILE" "$ACTIVE_REMOTE_FILE" "$NOTE_FILE"
+                rm -f "$LAST_BACKUP_FILE" "$CLOUD_PATH_FILE" "$ACTIVE_REMOTE_FILE" "$LOCAL_RETENTION_FILE" "$NOTE_FILE"
 
                 # 询问是否删除本地备份目录
                 if [ -d "$BACKUP_DIR" ]; then
@@ -3275,8 +3772,8 @@ instance_selector() {
 # 入口逻辑
 # =================================================================
 
-# 1. 命令行静默云备份模式（cron 调用: stx --cloud-backup [N]）
-if [ "${1:-}" == "--cloud-backup" ]; then
+# 1. 命令行静默定时备份模式（cron 调用: stx --cloud-backup [N] / stx --local-backup [N]）
+if [ "${1:-}" == "--cloud-backup" ] || [ "${1:-}" == "--local-backup" ]; then
     if [ $# -gt 2 ]; then
         error "参数过多: $*" >&2
         show_cli_usage >&2
@@ -3292,7 +3789,11 @@ if [ "${1:-}" == "--cloud-backup" ]; then
         exit 1
     fi
     load_instance "$cb_inst"
-    run_cloud_backup_job 1
+    if [ "$1" == "--local-backup" ]; then
+        run_local_backup_job 1
+    else
+        run_cloud_backup_job 1
+    fi
     exit $?
 fi
 
