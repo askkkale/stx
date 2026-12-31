@@ -1,0 +1,2544 @@
+#!/bin/bash
+
+# =================================================================
+# SillyTavern 管理脚本 (stx) - v3.7 多实例版
+# =================================================================
+# 支持在同一台服务器上运行最多 5 个独立的 SillyTavern 实例
+# 用法:
+#   stx                    — 自动选择实例（单实例直接进入，多实例弹出选择器）
+#   stx N                  — 直接管理实例 N (1-5)
+#   stx --cloud-backup [N] — 静默云备份与云端滚动留档（定时任务用）
+# 与单实例版的 st 命令相互独立，可在同一台机器共存
+# 路径布局: 实例 N -> /root/SillyTavern_N (stN.service, /root/stN_backups)
+#           /root/SillyTavern 由单实例 st 版专用，本脚本不使用
+# =================================================================
+# v3.7 变更:
+#   - 修复: 在线热备份期间有人聊天触发 GNU tar 退出码 1 时，误判失败并 rm -f 删包导致
+#     定时云备份静默断更的严重 Bug；现统一收拢为 pack_user_data()，容忍退出码 1 并通过
+#     gzip -t 校验归档完整性，同时兼容多用户模式下的 data 子目录
+#   - 新增: 云端备份留档策略——每月 7 / 17 / 27 号备份永久保留（不设上限），其余普通日仅保留
+#     最新 1 份日常救急滚动包（手动上传文件永不触碰）；新增 cloud_backup.log 日志与菜单内
+#     一键测试上传/日志查看
+#   - 修复: setup_command 增加脚本头特征与常规文件校验，防止 curl | bash 管道执行时把系统
+#     /bin/bash 覆盖到 /usr/local/bin/stx；补齐顶部标准 PATH 适配 cron 极简环境
+#   - 修复: 重装前强制执行无节流备份并校验返回值（备份失败立即中止 rm -rf），支持一键保留并
+#     自动迁回原 data 用户数据；菜单明确区分“重装当前实例”与“无损切换分支”
+#   - 修复: 新装优先从仓库 default/config.yaml 初始化配置（规避 8000 端口被占导致初始化失败）；
+#     npm install 增加 --omit=dev 与 systemd NODE_ENV=production，防小内存机器 OOM；
+#     优先定位 v24+ Node 路径，防止旧版 nvm 劫持
+#   - 修复: 升级更新兼容版本回退后的游离指针 (detached HEAD) 与 package-lock.json 冲突
+#   - 修复: 修改账号仅作用域限定在 basicAuthUser 块内（防误伤 requestProxy），增加空值保护
+#   - 修复: 补齐精简 Debian/Ubuntu 缺失的 gnupg / unzip / ca-certificates / iproute2 依赖
+#   - 增强: 恢复每实例 GDrive + OneDrive 双网盘并存与活跃网盘切换，恢复云端列表报错回显；
+#     无头授权采用 stty -icanon 读取 token，彻底解决 OneDrive 超 4095 字节 JSON 粘贴截断与
+#     drive_id 自动探测问题
+#   - 增强: 端口冲突检测覆盖其它 stx 实例、单实例 st 版以及 ss -tuln 系统实时监听端口；
+#     校准系统时区时自动换算已有定时任务，避免 8 小时偏移；全部目录切换改为子 shell 隔离，
+#     允许删除最后一个实例，实时日志按 Ctrl+C 安全退回主菜单
+# =================================================================
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
+# --- 常量 ---
+MAX_INSTANCES=5
+BJ_TZ="Asia/Shanghai"
+DATA_SUB_DIR="data/default-user"
+# 脚本统一安装路径：首次运行会把自身复制到这里（真实拷贝）
+# cron、stx 命令都指向它；与单实例版的 st 命令相互独立、可共存
+ST_BIN="/usr/local/bin/stx"
+
+# --- 颜色定义 ---
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+# --- 权限检查 ---
+if [ "$(id -u)" -ne 0 ]; then
+    echo -e "${RED}错误：请使用 sudo 或 root 运行${NC}"
+    exit 1
+fi
+
+# =================================================================
+# 实例管理核心
+# =================================================================
+
+load_instance() {
+    local id="$1"
+    CURRENT_INSTANCE="$id"
+    ST_DIR="/root/SillyTavern_${id}"
+    SERVICE_NAME="st${id}.service"
+    SERVICE_FILE="/etc/systemd/system/st${id}.service"
+    BACKUP_DIR="/root/st${id}_backups"
+    CLOUD_LOG_FILE="$BACKUP_DIR/cloud_backup.log"
+    CADDY_DOMAIN_FILE="/etc/caddy/.st${id}_domain"
+    LAST_BACKUP_FILE="/root/.last_backup_time_st${id}"
+    CLOUD_PATH_FILE="/root/.st${id}_cloud_path"
+    ACTIVE_REMOTE_FILE="/root/.st${id}_active_remote"
+    CLOUD_PATH="SillyTavern_${id}_Backups"
+    CONFIG_FILE="$ST_DIR/config.yaml"
+    FULL_DATA_PATH="$ST_DIR/$DATA_SUB_DIR"
+    # 加载用户自定义的云端文件夹名（若存在）
+    if [ -f "$CLOUD_PATH_FILE" ]; then
+        local custom_path
+        custom_path=$(cat "$CLOUD_PATH_FILE")
+        [ -n "$custom_path" ] && CLOUD_PATH="$custom_path"
+    fi
+}
+
+detect_instances() {
+    INSTALLED_INSTANCES=()
+    local i
+    for i in $(seq 1 "$MAX_INSTANCES"); do
+        if [ -f "/root/SillyTavern_${i}/config.yaml" ]; then
+            INSTALLED_INSTANCES+=("$i")
+        fi
+    done
+}
+
+get_next_slot() {
+    detect_instances
+    local i j found
+    for i in $(seq 1 "$MAX_INSTANCES"); do
+        found=0
+        for j in "${INSTALLED_INSTANCES[@]}"; do
+            [ "$j" == "$i" ] && { found=1; break; }
+        done
+        if [ $found -eq 0 ]; then echo "$i"; return 0; fi
+    done
+    return 1
+}
+
+# --- 旧版实例1 迁移：/root/SillyTavern -> /root/SillyTavern_1 ---
+migrate_legacy_instance1() {
+    echo -e "${CYAN}>>> 开始迁移旧版实例1 ...${NC}"
+    systemctl stop st.service 2>/dev/null
+    systemctl disable st.service 2>/dev/null
+
+    if ! mv /root/SillyTavern /root/SillyTavern_1; then
+        error "目录迁移失败，已中止（服务保持停止状态，数据未动）"
+        return 1
+    fi
+
+    # 备份目录（若新目录已存在则并入）
+    if [ -d /root/st_backups ]; then
+        if [ -d /root/st1_backups ]; then
+            mv /root/st_backups/* /root/st1_backups/ 2>/dev/null
+            rmdir /root/st_backups 2>/dev/null
+        else
+            mv /root/st_backups /root/st1_backups
+        fi
+    fi
+
+    # 标记文件
+    [ -f /root/.last_backup_time ] && mv /root/.last_backup_time /root/.last_backup_time_st1
+    [ -f /root/.st_cloud_path ]    && mv /root/.st_cloud_path /root/.st1_cloud_path
+    [ -f /root/.st_active_remote ] && mv /root/.st_active_remote /root/.st1_active_remote
+    [ -f /etc/caddy/.st_domain ]   && mv /etc/caddy/.st_domain /etc/caddy/.st1_domain
+
+    # 定时重启条目：st.service -> st1.service（精确匹配，不碰 st2 等）
+    if crontab -l >/dev/null 2>&1; then
+        crontab -l 2>/dev/null | sed 's|systemctl restart st\.service|systemctl restart st1.service|' | crontab - 2>/dev/null
+    fi
+
+    # 旧服务文件移除，按新路径重建 st1.service
+    rm -f /etc/systemd/system/st.service
+    load_instance 1
+    install_service_file
+    systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
+    systemctl start "$SERVICE_NAME"
+    sleep 2
+    if check_status; then
+        success "迁移完成：/root/SillyTavern_1 (st1.service) 已启动"
+        info "现在 /root/SillyTavern 路径已空出，可供单实例 st 版使用"
+    else
+        error "迁移完成但服务未能启动，请查看日志（主菜单 8）"
+    fi
+    read -p "按回车继续..."
+}
+
+# 启动时检测是否存在待迁移的旧版实例1（仅交互模式下询问）
+check_legacy_instance1() {
+    [ -d /root/SillyTavern_1 ] && return
+    [ -f /root/.stx_no_migrate ] && return
+    [ -f /root/SillyTavern/config.yaml ] || return
+
+    clear
+    echo -e "=============================================================="
+    echo -e "   检测到 /root/SillyTavern 存在已安装的酒馆"
+    echo -e "=============================================================="
+    echo -e "它可能是 ${CYAN}旧版 stx 的实例1${NC}，也可能是 ${CYAN}单实例 st 版${NC} 的安装。"
+    echo -e ""
+    echo -e "本版本起，stx 的实例1 使用独立路径 ${GREEN}/root/SillyTavern_1${NC}，"
+    echo -e "${GREEN}/root/SillyTavern${NC} 完全留给单实例 st 版。"
+    echo -e "--------------------------------------------------------------"
+    echo -e "  1. 这是旧版 stx 的实例1 —— ${YELLOW}迁移${NC}到 /root/SillyTavern_1"
+    echo -e "     (目录/服务/备份/定时任务整体搬迁，数据不变)"
+    echo -e "  2. 这是单实例 st 版 —— ${YELLOW}不迁移${NC}，stx 以后不管它"
+    echo -e "     (本提示不再出现)"
+    echo -e "=============================================================="
+    read -p " 请选择 [1/2]: " mig
+    case "$mig" in
+        1) migrate_legacy_instance1 ;;
+        2) touch /root/.stx_no_migrate
+           info "已记录：/root/SillyTavern 归单实例 st 版管理"
+           sleep 1 ;;
+        *) warn "未选择，本次跳过（下次启动会再询问）"; sleep 1 ;;
+    esac
+}
+
+# --- 辅助函数 ---
+info()    { echo -e "${BLUE}[INFO]${NC} $1"; }
+success() { echo -e "${GREEN}[OK]${NC} $1"; }
+warn()    { echo -e "${YELLOW}[WARN]${NC} $1"; }
+error()   { echo -e "${RED}[ERR]${NC} $1"; }
+
+setup_command() {
+    local src="${BASH_SOURCE[0]:-$0}"
+    [ -f "$src" ] || return
+    local self
+    self=$(readlink -f "$src" 2>/dev/null)
+    [ -z "$self" ] || [ ! -f "$self" ] && return
+    [ "$self" == "$ST_BIN" ] && return
+
+    # 校验文件头部确实是本脚本（防止 curl ... | bash 时将 /usr/bin/bash 误拷到 /usr/local/bin/stx）
+    if ! head -n 10 "$self" 2>/dev/null | grep -q "SillyTavern"; then
+        return
+    fi
+
+    if ! cmp -s "$self" "$ST_BIN" 2>/dev/null; then
+        mkdir -p "$(dirname "$ST_BIN")"
+        rm -f "$ST_BIN"
+        cp -f "$self" "$ST_BIN"
+        chmod +x "$ST_BIN"
+        info "脚本已安装/更新到 $ST_BIN，之后随时输入 stx 即可使用"
+    fi
+}
+
+# --- 时区转换辅助函数（cron 用系统本地时间触发，但 UI 统一按北京时间）---
+bj_to_local_hour() {
+    local bj_h="$1"
+    local epoch result
+    epoch=$(TZ="$BJ_TZ" date -d "today ${bj_h}:00" "+%s" 2>/dev/null)
+    [ -z "$epoch" ] && { echo "$bj_h"; return; }
+    result=$(date -d "@$epoch" "+%H" 2>/dev/null)
+    [ -z "$result" ] && result="$bj_h"
+    echo "$((10#$result))"
+}
+
+local_to_bj_hour() {
+    local local_h="$1"
+    local epoch result
+    epoch=$(date -d "today ${local_h}:00" "+%s" 2>/dev/null)
+    [ -z "$epoch" ] && { echo "$local_h"; return; }
+    result=$(TZ="$BJ_TZ" date -d "@$epoch" "+%H" 2>/dev/null)
+    [ -z "$result" ] && result="$local_h"
+    echo "$((10#$result))"
+}
+
+check_status() {
+    systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null
+}
+
+# --- Node / npm 路径解析（优先定位 v24+，避免旧版 nvm 路径劫持）---
+resolve_node_bin() {
+    local cand ver
+    for cand in "/usr/bin/node" "$(command -v node 2>/dev/null)" "/usr/local/bin/node" "$(command -v nodejs 2>/dev/null)"; do
+        [ -n "$cand" ] && [ -x "$cand" ] || continue
+        ver=$("$cand" -v 2>/dev/null | sed 's/^v//;s/\..*//')
+        if [[ "$ver" =~ ^[0-9]+$ ]] && [ "$ver" -ge 24 ]; then
+            echo "$cand"
+            return 0
+        fi
+    done
+    for cand in "/usr/bin/node" "$(command -v node 2>/dev/null)" "$(command -v nodejs 2>/dev/null)"; do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then
+            echo "$cand"
+            return 0
+        fi
+    done
+    echo "/usr/bin/node"
+}
+
+get_node_major() {
+    local nbin ver
+    nbin=$(resolve_node_bin)
+    [ -x "$nbin" ] || { echo ""; return; }
+    ver=$("$nbin" -v 2>/dev/null | sed 's/^v//;s/\..*//')
+    [[ "$ver" =~ ^[0-9]+$ ]] && echo "$ver" || echo ""
+}
+
+resolve_npm_bin() {
+    local nbin ndir
+    nbin=$(resolve_node_bin)
+    ndir=$(dirname "$nbin")
+    if [ -x "$ndir/npm" ]; then
+        echo "$ndir/npm"
+    elif command -v npm &>/dev/null; then
+        command -v npm
+    else
+        echo "/usr/bin/npm"
+    fi
+}
+
+ensure_node_24() {
+    local node_major
+    node_major=$(get_node_major)
+    if [ -z "$node_major" ] || [ "$node_major" -lt 24 ]; then
+        info "正在安装/升级 Node.js v24..."
+        if ! curl -fsSL https://deb.nodesource.com/setup_24.x | bash - > /tmp/node_setup.log 2>&1; then
+            error "Node 源配置失败，详情请查看报错日志：cat /tmp/node_setup.log"
+            return 1
+        fi
+        if ! DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs -qq; then
+            error "Node.js 安装失败"
+            return 1
+        fi
+        hash -r 2>/dev/null
+    fi
+    return 0
+}
+
+# --- YAML 安全精准编辑（避免误伤 browserLaunch.port 与 requestProxy.username/password）---
+update_config_port() {
+    local port="$1"
+    [ -f "$CONFIG_FILE" ] || return 1
+    PORT_VAL="$port" perl -pi -e 's/^port:\s*.*/port: $ENV{PORT_VAL}/' "$CONFIG_FILE"
+}
+
+init_config_defaults() {
+    [ -f "$CONFIG_FILE" ] || return 1
+    perl -pi -e '
+        s/^listen:\s*false\b/listen: true/;
+        s/^whitelistMode:\s*true\b/whitelistMode: false/;
+        s/^basicAuthMode:\s*false\b/basicAuthMode: true/;
+    ' "$CONFIG_FILE"
+}
+
+update_config_auth() {
+    local user="$1"
+    local pass="$2"
+    [ -f "$CONFIG_FILE" ] || return 1
+    perl -pi -e 's/^basicAuthMode:\s*false\b/basicAuthMode: true/' "$CONFIG_FILE"
+    ST_USER="$user" ST_PASS="$pass" perl -pi -e '
+        BEGIN {
+            $u = $ENV{ST_USER}; $u =~ s/(["\\])/\\$1/g;
+            $p = $ENV{ST_PASS}; $p =~ s/(["\\])/\\$1/g;
+        }
+        if (/^basicAuthUser:\s*(#.*)?$/) { $in_auth = 1; }
+        elsif (/^\S/) { $in_auth = 0; }
+        elsif ($in_auth) {
+            s/^(\s*username:\s*).*/${1}"$u"/;
+            s/^(\s*password:\s*).*/${1}"$p"/;
+        }
+    ' "$CONFIG_FILE"
+}
+
+# --- 云备份 cron 条目管理（按 "--cloud-backup N" 尾部标记匹配）---
+# 注意：无编号的 "--cloud-backup" 条目属于单实例 st 版，本脚本一律不碰
+get_cloud_cron_line() {
+    local n="$1"
+    crontab -l 2>/dev/null | awk -v n="$n" '
+        $0 !~ /^[[:space:]]*#/ && $0 ~ ("--cloud-backup[ \t]+" n "[ \t]*$") { print; exit }
+    '
+}
+
+clean_cloud_cron() {
+    local n="$1"
+    local existing
+    existing=$(crontab -l 2>/dev/null) || return 0
+    printf '%s\n' "$existing" | awk -v n="$n" '
+        $0 !~ /^[[:space:]]*#/ && $0 ~ ("--cloud-backup[ \t]+" n "[ \t]*$") { next }
+        { print }
+    ' | crontab - 2>/dev/null
+}
+
+# --- 端口冲突检测（其它 stx 实例 + 单实例 st 版 + ss 实时监听端口）---
+# 返回 0 表示冲突（stdout 输出原因），返回 1 表示可用
+check_port_conflict() {
+    local port="$1"
+    local i cfg p
+    for i in $(seq 1 "$MAX_INSTANCES"); do
+        [ "$i" == "$CURRENT_INSTANCE" ] && continue
+        cfg="/root/SillyTavern_${i}/config.yaml"
+        if [ -f "$cfg" ]; then
+            p=$(awk '/^port:[[:space:]]*/{print $2; exit}' "$cfg" | tr -cd '0-9')
+            if [ -n "$p" ] && [ "$p" == "$port" ]; then
+                echo "已被实例 $i 配置占用"
+                return 0
+            fi
+        fi
+    done
+    if [ -f "/root/SillyTavern/config.yaml" ]; then
+        p=$(awk '/^port:[[:space:]]*/{print $2; exit}' "/root/SillyTavern/config.yaml" | tr -cd '0-9')
+        if [ -n "$p" ] && [ "$p" == "$port" ]; then
+            echo "已被单实例版 (/root/SillyTavern) 配置占用"
+            return 0
+        fi
+    fi
+    local self_running_port=""
+    if [ -f "$CONFIG_FILE" ] && check_status; then
+        self_running_port=$(get_st_port)
+    fi
+    if [ "$port" != "$self_running_port" ] && command -v ss &>/dev/null; then
+        if ss -tuln 2>/dev/null | awk 'NR>1 {print $5}' | grep -qE "(^|[:.])${port}$"; then
+            echo "已被本机其它运行中的服务监听占用"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# --- Caddy 安全块操作（忽略 # 注释的花括号深度计数，支持 tls{} 等嵌套块）---
+caddy_strip_block() {
+    local file="$1"
+    local domain="$2"
+    [ -f "$file" ] || return 1
+    awk -v target="$domain" '
+        function clean_line(s) {
+            sub(/(^|[[:space:]])#.*$/, "", s)
+            return s
+        }
+        function brace_delta(s,   i, c, d) {
+            s = clean_line(s)
+            d = 0
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c == "{") d++
+                else if (c == "}") d--
+            }
+            return d
+        }
+        BEGIN { in_block = 0; depth = 0; skip_blank = 0 }
+        in_block == 0 {
+            cl = clean_line($0)
+            if (target != "") {
+                tmp = cl
+                sub(/^[[:space:]]+/, "", tmp)
+                sub(/[[:space:]]+$/, "", tmp)
+                if (index(tmp, target) == 1 && index(cl, "{") > 0) {
+                    after = substr(tmp, length(target) + 1, 1)
+                    if (after == "" || after == " " || after == "\t" || after == "," || after == "{") {
+                        in_block = 1
+                        depth = brace_delta(cl)
+                        if (depth <= 0) { in_block = 0; depth = 0 }
+                        skip_blank = 1
+                        next
+                    }
+                }
+            }
+            if (skip_blank && $0 ~ /^[[:space:]]*$/) { skip_blank = 0; next }
+            skip_blank = 0
+            print
+            next
+        }
+        {
+            depth += brace_delta($0)
+            if (depth <= 0) { in_block = 0; depth = 0 }
+            next
+        }
+    ' "$file"
+}
+
+caddy_replace_port_in_block() {
+    local file="$1"
+    local domain="$2"
+    local newport="$3"
+    [ -f "$file" ] || return 1
+    awk -v target="$domain" -v newport="$newport" '
+        function clean_line(s) {
+            sub(/(^|[[:space:]])#.*$/, "", s)
+            return s
+        }
+        function brace_delta(s,   i, c, d) {
+            s = clean_line(s)
+            d = 0
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c == "{") d++
+                else if (c == "}") d--
+            }
+            return d
+        }
+        BEGIN { in_block = 0; depth = 0 }
+        in_block == 0 {
+            cl = clean_line($0)
+            tmp = cl
+            sub(/^[[:space:]]+/, "", tmp)
+            sub(/[[:space:]]+$/, "", tmp)
+            if (target != "" && index(tmp, target) == 1 && index(cl, "{") > 0) {
+                after = substr(tmp, length(target) + 1, 1)
+                if (after == "" || after == " " || after == "\t" || after == "," || after == "{") {
+                    in_block = 1
+                    depth = brace_delta(cl)
+                    line_out = $0
+                    if (depth > 0) {
+                        gsub(/reverse_proxy[[:space:]]+(localhost|127\.0\.0\.1):[0-9]+/, "reverse_proxy localhost:" newport, line_out)
+                    }
+                    print line_out
+                    if (depth <= 0) { in_block = 0; depth = 0 }
+                    next
+                }
+            }
+            print
+            next
+        }
+        {
+            line_out = $0
+            if (in_block && depth > 0 && line_out !~ /^[[:space:]]*#/) {
+                gsub(/reverse_proxy[[:space:]]+(localhost|127\.0\.0\.1):[0-9]+/, "reverse_proxy localhost:" newport, line_out)
+            }
+            depth += brace_delta($0)
+            if (depth <= 0) { in_block = 0; depth = 0 }
+            print line_out
+            next
+        }
+    ' "$file"
+}
+
+caddy_find_domain_by_port() {
+    local file="$1"
+    local port="$2"
+    [ -f "$file" ] && [ -n "$port" ] || return 1
+    awk -v port="$port" '
+        function clean_line(s) {
+            sub(/(^|[[:space:]])#.*$/, "", s)
+            return s
+        }
+        function brace_delta(s,   i, c, d) {
+            s = clean_line(s)
+            d = 0
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c == "{") d++
+                else if (c == "}") d--
+            }
+            return d
+        }
+        BEGIN { in_block = 0; depth = 0; cur_dom = "" }
+        in_block == 0 {
+            cl = clean_line($0)
+            if (index(cl, "{") > 0) {
+                tmp = cl
+                sub(/^[[:space:]]+/, "", tmp)
+                sub(/[[:space:],{].*$/, "", tmp)
+                if (tmp != "" && substr(tmp, 1, 1) != "(" && substr(tmp, 1, 1) != "{") {
+                    in_block = 1
+                    cur_dom = tmp
+                    depth = brace_delta(cl)
+                    if (cl ~ ("reverse_proxy[[:space:]]+(localhost|127\\.0\\.0\\.1):" port "([^0-9]|$)")) {
+                        print cur_dom
+                        exit
+                    }
+                    if (depth <= 0) { in_block = 0; depth = 0; cur_dom = "" }
+                }
+            }
+            next
+        }
+        {
+            cl = clean_line($0)
+            if (cl ~ ("reverse_proxy[[:space:]]+(localhost|127\\.0\\.0\\.1):" port "([^0-9]|$)")) {
+                print cur_dom
+                exit
+            }
+            depth += brace_delta(cl)
+            if (depth <= 0) { in_block = 0; depth = 0; cur_dom = "" }
+        }
+    ' "$file"
+}
+
+domain_used_by_other_instance() {
+    local domain="$1"
+    local i dfile d
+    for i in $(seq 1 "$MAX_INSTANCES"); do
+        [ "$i" == "$CURRENT_INSTANCE" ] && continue
+        dfile="/etc/caddy/.st${i}_domain"
+        if [ -f "$dfile" ]; then
+            d=$(cat "$dfile")
+            if [ "$d" == "$domain" ]; then
+                echo "实例 $i"
+                return 0
+            fi
+        fi
+    done
+    if [ -f "/etc/caddy/.st_domain" ] && [ "$(cat /etc/caddy/.st_domain)" == "$domain" ]; then
+        echo "单实例 st 版"
+        return 0
+    fi
+    return 1
+}
+
+get_pid() {
+    if check_status; then
+        systemctl show --property MainPID --value "$SERVICE_NAME"
+    else
+        echo "0"
+    fi
+}
+
+get_st_port() {
+    if [ -f "$CONFIG_FILE" ]; then
+        local port
+        port=$(awk '/^port:[[:space:]]*/{print $2; exit}' "$CONFIG_FILE" | tr -cd '0-9')
+        echo "${port:-8000}"
+    else
+        echo "8000"
+    fi
+}
+
+# =================================================================
+# 核心功能模块
+# =================================================================
+
+# 1. 依赖安装（含精简 Debian/Ubuntu 所需的 gnupg / unzip / ca-certificates / iproute2）
+check_dependencies() {
+    local pkgs=("git" "curl" "ca-certificates" "gnupg" "unzip" "openssh-client" "cron" "iproute2")
+    local need_install=0 pkg
+    for pkg in "${pkgs[@]}"; do
+        if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+            need_install=1; break
+        fi
+    done
+    if [ $need_install -eq 1 ]; then
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}" -qq
+        systemctl enable cron >/dev/null 2>&1
+        systemctl start cron >/dev/null 2>&1
+    fi
+}
+
+# 2. 服务配置
+install_service_file() {
+    local node_path
+    node_path=$(resolve_node_bin)
+
+    cat > "$SERVICE_FILE" <<EOF
+[Unit]
+Description=SillyTavern Instance $CURRENT_INSTANCE
+After=network.target
+
+[Service]
+Type=simple
+User=root
+Environment=NODE_ENV=production
+WorkingDirectory=$ST_DIR
+ExecStart=$node_path server.js
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+}
+
+# 3. 安装 / 重装逻辑
+install_st() {
+    check_dependencies
+    echo -e "${BLUE}>>> 开始安装实例 $CURRENT_INSTANCE ...${NC}"
+    if command -v screen &> /dev/null; then screen -X -S st_session quit 2>/dev/null; fi
+
+    local keep_data="n"
+    local stash_data_dir=""
+
+    # 重装保护：强制无节流备份（若备份失败立即中止，绝不往下 rm -rf）
+    if [ -d "$ST_DIR/data/default-user" ]; then
+        echo -e "${YELLOW}检测到实例 $CURRENT_INSTANCE 已有用户数据，正在执行重装前强制备份...${NC}"
+        if ! create_backup_auto "force"; then
+            error "重装前备份失败，为保护现有存档已中止重装！请检查磁盘空间。"
+            read -p "按回车键返回..."
+            return 1
+        fi
+        read -p "重装后是否自动保留并迁回当前用户数据 (data 目录)? [Y/n] (默认 Y): " kd_ans
+        if [[ ! "$kd_ans" =~ ^[nN]$ ]]; then
+            keep_data="y"
+        fi
+    fi
+
+    if ! ensure_node_24; then
+        read -p "按回车键返回..."
+        return 1
+    fi
+
+    systemctl stop "$SERVICE_NAME" 2>/dev/null
+
+    # 如选择保留数据，先把 data 暂存到旁路安全目录
+    if [ "$keep_data" == "y" ] && [ -d "$ST_DIR/data" ]; then
+        stash_data_dir="/root/.st${CURRENT_INSTANCE}_data_reinstall_$$"
+        rm -rf "$stash_data_dir"
+        if ! mv "$ST_DIR/data" "$stash_data_dir"; then
+            error "暂存原 data 目录失败，已中止重装"
+            read -p "按回车键返回..."
+            return 1
+        fi
+    fi
+
+    # 离开待删除目录，防止 cwd 悬空
+    cd /root 2>/dev/null || cd /
+    rm -rf "$ST_DIR"
+    echo -e "分支选择: 1) Release(稳定)  2) Staging(测试)"
+    read -p "选项 (默认1): " b
+    local branch="release"
+    [ "$b" == "2" ] && branch="staging"
+
+    if ! git clone https://github.com/SillyTavern/SillyTavern -b "$branch" "$ST_DIR"; then
+        error "git clone 失败（网络问题或分支不存在）"
+        rm -rf "$ST_DIR"
+        if [ -n "$stash_data_dir" ] && [ -d "$stash_data_dir" ]; then
+            mkdir -p "$ST_DIR"
+            mv "$stash_data_dir" "$ST_DIR/data"
+            warn "原用户数据已退回 $ST_DIR/data（且已在 $BACKUP_DIR 留有完整备份）"
+        fi
+        read -p "按回车键返回..."
+        return 1
+    fi
+
+    local npm_bin node_bin
+    npm_bin=$(resolve_npm_bin)
+    node_bin=$(resolve_node_bin)
+
+    if ! ( cd "$ST_DIR" && "$npm_bin" install --no-audit --no-fund --omit=dev ); then
+        error "npm install 失败"
+        if [ -n "$stash_data_dir" ] && [ -d "$stash_data_dir" ]; then
+            rm -rf "$ST_DIR/data"
+            mv "$stash_data_dir" "$ST_DIR/data"
+            warn "原用户数据已还原至 $ST_DIR/data"
+        fi
+        read -p "按回车键返回..."
+        return 1
+    fi
+
+    # 迁回保留的用户数据
+    if [ -n "$stash_data_dir" ] && [ -d "$stash_data_dir" ]; then
+        rm -rf "$ST_DIR/data"
+        mv "$stash_data_dir" "$ST_DIR/data"
+        success "原用户数据 (data 目录) 已无损迁回"
+    fi
+
+    # 配置文件生成：优先直接拷贝仓库内置模板（零延迟且规避 8000 端口冲突），回退采用临时空闲端口启动
+    if [ -f "$ST_DIR/default/config.yaml" ]; then
+        cp -f "$ST_DIR/default/config.yaml" "$CONFIG_FILE"
+    else
+        local init_port=$((18000 + CURRENT_INSTANCE))
+        ( cd "$ST_DIR" && "$node_bin" server.js --port "$init_port" > /dev/null 2>&1 ) &
+        local IPID=$!
+        echo -e "${BLUE}>>> 等待配置文件生成...${NC}"
+        local count=0
+        while [ ! -f "$CONFIG_FILE" ] && [ $count -lt 30 ]; do
+            if ! kill -0 "$IPID" 2>/dev/null; then
+                error "Node 进程意外退出"; break
+            fi
+            sleep 1; ((count++))
+        done
+        kill "$IPID" 2>/dev/null
+        wait "$IPID" 2>/dev/null
+    fi
+
+    if [ ! -f "$CONFIG_FILE" ]; then
+        error "配置文件生成失败！"
+        read -p "按回车键返回..."
+        return 1
+    fi
+
+    # 自动计算首个无冲突的建议端口
+    local suggested_port=$((8000 + CURRENT_INSTANCE))
+    while check_port_conflict "$suggested_port" >/dev/null 2>&1 && [ $suggested_port -lt 65500 ]; do
+        ((suggested_port++))
+    done
+
+    local custom_port="" conflict_reason=""
+    while true; do
+        read -p "设置端口 (建议 $suggested_port): " custom_port
+        custom_port="${custom_port:-$suggested_port}"
+        if ! [[ "$custom_port" =~ ^[0-9]+$ ]] || [ "$custom_port" -lt 1 ] || [ "$custom_port" -gt 65535 ]; then
+            error "无效端口号 (1-65535)"
+            continue
+        fi
+        if conflict_reason=$(check_port_conflict "$custom_port"); then
+            error "端口 $custom_port 不可用（${conflict_reason}），请换一个"
+            continue
+        fi
+        break
+    done
+    update_config_port "$custom_port"
+
+    local U="" P=""
+    while [ -z "$U" ]; do
+        read -p "设置用户名: " U
+        [ -z "$U" ] && warn "用户名不能为空"
+    done
+    while [ -z "$P" ]; do
+        read -s -p "设置密码: " P
+        echo
+        [ -z "$P" ] && warn "密码不能为空"
+    done
+
+    init_config_defaults
+    update_config_auth "$U" "$P"
+
+    install_service_file
+    systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
+    systemctl start "$SERVICE_NAME"
+    sleep 2
+    if check_status; then
+        success "实例 $CURRENT_INSTANCE 安装完成 (端口 $custom_port)"
+    else
+        error "安装完成但服务未能启动，请查看日志（主菜单 8）"
+    fi
+    read -p "按回车键继续..."
+    return 0
+}
+
+# 4. 日志查看（同时兼容按回车与 Ctrl+C 安全返回主菜单，不杀外层脚本）
+view_logs() {
+    clear
+    echo -e "${YELLOW}=== 实例 $CURRENT_INSTANCE 实时日志 (按回车或 Ctrl+C 返回主菜单) ===${NC}"
+    echo -e "--------------------------------------------------------------"
+    journalctl -u "$SERVICE_NAME" -f -n 50 &
+    local log_pid=$!
+    trap 'kill "$log_pid" 2>/dev/null' INT
+    read -r _
+    kill "$log_pid" 2>/dev/null
+    wait "$log_pid" 2>/dev/null
+    trap - INT
+}
+
+# --- 统一数据打包函数（修复在线聊天写入触发 GNU tar 退出码 1 误删备份包的 Bug）---
+pack_user_data() {
+    local out_file="$1"
+    PACK_WARN=0
+    PACK_LAST_ERR=""
+    if [ ! -d "$ST_DIR/data/default-user" ]; then
+        PACK_LAST_ERR="数据目录不存在 ($ST_DIR/data/default-user)"
+        return 1
+    fi
+    mkdir -p "$(dirname "$out_file")"
+
+    # 确保 default-user 排在首位以兼容旧版恢复校验，同时打包多用户模式下的其余目录（排除 _cache 与 *.old）
+    local items=("default-user")
+    local entry base
+    for entry in "$ST_DIR/data"/*; do
+        [ -e "$entry" ] || continue
+        base=$(basename "$entry")
+        case "$base" in
+            default-user|_cache|*.old) continue ;;
+            *) items+=("$base") ;;
+        esac
+    done
+
+    local tar_err rc
+    tar_err=$(tar -C "$ST_DIR/data" \
+        --warning=no-file-changed \
+        --ignore-failed-read \
+        -zcf "$out_file" "${items[@]}" 2>&1)
+    rc=$?
+
+    # GNU tar: 0 = 无警告, 1 = 打包期间有聊天文件被实时写入/轮转（归档本身可用）, >=2 = 磁盘满等致命错误
+    if [ $rc -le 1 ] && [ -s "$out_file" ] && gzip -t "$out_file" >/dev/null 2>&1; then
+        [ $rc -eq 1 ] && PACK_WARN=1
+        return 0
+    else
+        rm -f "$out_file"
+        PACK_LAST_ERR="tar exit=$rc${tar_err:+ ($(echo "$tar_err" | tr '\n' ' ' | head -c 180))}"
+        return 1
+    fi
+}
+
+# --- 本地备份滚动清理（仅清理 AUTO 与 CLOUD，手动备份永不删除）---
+cleanup_old_backups() {
+    local type="$1"
+    local max=7
+    local pattern="*_${type}.tar.gz"
+    local files=()
+    mapfile -t files < <(ls -t "$BACKUP_DIR"/$pattern 2>/dev/null)
+    if [ ${#files[@]} -gt $max ]; then
+        local i
+        for ((i=max; i<${#files[@]}; i++)); do
+            rm -f "${files[$i]}"
+        done
+    fi
+}
+
+# --- 自动备份（参数 $1 == "force" 时跳过 10 分钟节流，用于重装前强保护）---
+create_backup_auto() {
+    local mode="${1:-normal}"
+    local last_backup_time=0
+    if [ -f "$LAST_BACKUP_FILE" ]; then
+        last_backup_time=$(cat "$LAST_BACKUP_FILE")
+        [[ "$last_backup_time" =~ ^[0-9]+$ ]] || last_backup_time=0
+    fi
+    local current_time
+    current_time=$(date +%s)
+    local time_diff=$((current_time - last_backup_time))
+    if [ "$mode" != "force" ] && [ $time_diff -lt 600 ]; then
+        warn "自动备份跳过：10分钟内已有备份"
+        return 0
+    fi
+
+    mkdir -p "$BACKUP_DIR"
+    if [ ! -d "$ST_DIR/data/default-user" ]; then
+        warn "自动备份跳过：$ST_DIR/data/default-user 不存在"
+        return 1
+    fi
+
+    local bname="ST${CURRENT_INSTANCE}_Backup_$(TZ="$BJ_TZ" date +%Y%m%d_%H%M)_AUTO.tar.gz"
+    echo -e "${CYAN}>>> 正在进行自动备份...${NC}"
+    if pack_user_data "$BACKUP_DIR/$bname"; then
+        success "自动备份完成: $bname"
+        echo "$current_time" > "$LAST_BACKUP_FILE"
+        cleanup_old_backups "AUTO"
+        echo -e "${CYAN}>>> 备份完成，继续执行后续操作...${NC}"
+        return 0
+    else
+        error "自动备份失败: $PACK_LAST_ERR"
+        return 1
+    fi
+}
+
+# --- 远程上传 (SCP) ---
+perform_scp_upload() {
+    local file="$1"
+    if [ -z "$file" ] || [ ! -f "$file" ]; then
+        error "文件不存在: $file"; return 1
+    fi
+    local remote_host remote_user remote_port remote_path
+    read -p "远程主机 (IP 或域名, 直接回车取消): " remote_host
+    if [ -z "$remote_host" ]; then
+        info "已取消上传"
+        return 0
+    fi
+    read -p "远程用户 (默认 root): " remote_user
+    remote_user="${remote_user:-root}"
+    read -p "远程端口 (默认 22): " remote_port
+    remote_port="${remote_port:-22}"
+    if ! [[ "$remote_port" =~ ^[0-9]+$ ]] || [ "$remote_port" -lt 1 ] || [ "$remote_port" -gt 65535 ]; then
+        error "无效远程端口: $remote_port"
+        return 1
+    fi
+    read -p "远程目录 (默认 /root/st_backups): " remote_path
+    remote_path="${remote_path:-/root/st_backups}"
+
+    # scp 需为 IPv6 地址套方括号，ssh 保持裸 IPv6
+    local scp_target="${remote_user}@${remote_host}"
+    if [[ "$remote_host" == *:* ]]; then
+        scp_target="${remote_user}@[${remote_host}]"
+    fi
+
+    info "正在上传: $(basename "$file") -> ${scp_target}:${remote_path}/"
+    if [[ "$remote_path" == "~/"* ]]; then
+        local rel_sub="${remote_path#\~/}"
+        ssh -p "$remote_port" "${remote_user}@${remote_host}" "mkdir -p \"\$HOME/${rel_sub}\"" 2>/dev/null
+    else
+        ssh -p "$remote_port" "${remote_user}@${remote_host}" "mkdir -p '${remote_path}'" 2>/dev/null
+    fi
+    scp -P "$remote_port" "$file" "${scp_target}:${remote_path}/" && \
+        success "上传完成" || error "上传失败"
+}
+
+# =================================================================
+# 云端备份管理 (rclone) 与 7 / 17 / 27 无上限留档策略
+# =================================================================
+
+log_cloud_backup() {
+    local msg="$1"
+    mkdir -p "$BACKUP_DIR"
+    local ts
+    ts=$(TZ="$BJ_TZ" date "+%Y-%m-%d %H:%M:%S")
+    echo "[$ts] $msg" >> "$CLOUD_LOG_FILE"
+    # 滚动保留最近 200 行日志
+    if [ -f "$CLOUD_LOG_FILE" ] && [ "$(wc -l < "$CLOUD_LOG_FILE")" -gt 200 ]; then
+        local tmp_log
+        tmp_log=$(tail -n 200 "$CLOUD_LOG_FILE")
+        printf '%s\n' "$tmp_log" > "$CLOUD_LOG_FILE"
+    fi
+}
+
+# 列出本实例所有已配置的云盘 remote (stN-gdrive / stN-onedrive)
+list_rclone_remotes() {
+    command -v rclone &> /dev/null || return
+    local prefix="st${CURRENT_INSTANCE}"
+    rclone listremotes 2>/dev/null | grep -E "^${prefix}-(gdrive|onedrive):$" | sed 's/:$//'
+}
+
+# 获取本实例当前活跃云盘 remote（优先级：活跃标记文件 > gdrive > onedrive）
+get_rclone_remote() {
+    command -v rclone &> /dev/null || return
+    local prefix="st${CURRENT_INSTANCE}"
+    local all
+    all=$(rclone listremotes 2>/dev/null)
+    if [ -f "$ACTIVE_REMOTE_FILE" ]; then
+        local active
+        active=$(cat "$ACTIVE_REMOTE_FILE")
+        if echo "$all" | grep -qx "${active}:"; then
+            echo "$active"
+            return
+        fi
+    fi
+    if echo "$all" | grep -qx "${prefix}-gdrive:"; then
+        echo "${prefix}-gdrive"
+    elif echo "$all" | grep -qx "${prefix}-onedrive:"; then
+        echo "${prefix}-onedrive"
+    fi
+}
+
+# 云端留档清理：
+# - 仅扫描本实例自动备份包 ST{N}_Backup_YYYYMMDD_HHMM_CLOUD.tar.gz（手动上传的包永不删除）
+# - 每月 07、17、27 号全部永久保留（不设数量上限；同一天若跑多次仅保留当天最新 1 份）
+# - 非 07/17/27 普通日期：仅保留最新 1 份日常救急滚动包（若最新包本身是 07/17/27 则普通日 0 残留）
+cleanup_cloud_backups() {
+    local remote="$1"
+    local cloud_path="$2"
+    CLOUD_CLEAN_SUMMARY=""
+    [ -z "$remote" ] || [ -z "$cloud_path" ] && return 0
+
+    local raw_list
+    if ! raw_list=$(rclone lsf "${remote}:${cloud_path}/" --files-only 2>/dev/null); then
+        CLOUD_CLEAN_SUMMARY="跳过云端旧包清理（读取云端文件列表失败）"
+        return 1
+    fi
+    [ -z "$raw_list" ] && return 0
+
+    local sorted_files=()
+    mapfile -t sorted_files < <(
+        printf '%s\n' "$raw_list" | \
+        grep -E "^ST${CURRENT_INSTANCE}_Backup_[0-9]{8}_[0-9]{4}_CLOUD\.tar\.gz$" | \
+        LC_ALL=C sort -r
+    )
+    if [ ${#sorted_files[@]} -le 1 ]; then
+        CLOUD_CLEAN_SUMMARY="云端当前共 ${#sorted_files[@]} 份自动备份，无需清理"
+        return 0
+    fi
+
+    local latest_kept=0
+    local -A kept_milestone_day=()
+    local to_delete=()
+    local fname ymd dd
+
+    for fname in "${sorted_files[@]}"; do
+        if [[ "$fname" =~ ^ST${CURRENT_INSTANCE}_Backup_([0-9]{6}([0-9]{2}))_[0-9]{4}_CLOUD\.tar\.gz$ ]]; then
+            ymd="${BASH_REMATCH[1]}"
+            dd="${BASH_REMATCH[2]}"
+            if [[ "$dd" == "07" || "$dd" == "17" || "$dd" == "27" ]]; then
+                if [ -z "${kept_milestone_day[$ymd]+x}" ]; then
+                    kept_milestone_day["$ymd"]=1
+                    latest_kept=1
+                else
+                    to_delete+=("$fname")
+                fi
+            else
+                if [ $latest_kept -eq 0 ]; then
+                    latest_kept=1
+                else
+                    to_delete+=("$fname")
+                fi
+            fi
+        fi
+    done
+
+    local del_ok=0 del_fail=0 f
+    for f in "${to_delete[@]}"; do
+        if rclone deletefile "${remote}:${cloud_path}/${f}" 2>/dev/null; then
+            ((del_ok++))
+        else
+            ((del_fail++))
+        fi
+    done
+    CLOUD_CLEAN_SUMMARY="清理过期日常包 ${del_ok} 份${del_fail:+ (失败 ${del_fail} 份)}，保留 7/17/27 存档 ${#kept_milestone_day[@]} 份"
+    return 0
+}
+
+# 执行单次自动云备份（$1: 1=cron 静默模式, 0=菜单交互测试模式）
+run_cloud_backup_job() {
+    local quiet="${1:-1}"
+    mkdir -p "$BACKUP_DIR"
+
+    if [ ! -d "$ST_DIR/data/default-user" ]; then
+        log_cloud_backup "[SKIP] 实例 $CURRENT_INSTANCE 数据目录不存在 ($ST_DIR/data/default-user)"
+        [ "$quiet" -eq 0 ] && error "数据目录不存在: $ST_DIR/data/default-user"
+        return 1
+    fi
+
+    local cb_remote
+    cb_remote=$(get_rclone_remote)
+    if [ -z "$cb_remote" ]; then
+        log_cloud_backup "[ERR] 实例 $CURRENT_INSTANCE 未配置云盘 remote，跳过自动备份"
+        [ "$quiet" -eq 0 ] && error "未配置云盘，请先配置云盘"
+        return 1
+    fi
+
+    local cb_bname="ST${CURRENT_INSTANCE}_Backup_$(TZ="$BJ_TZ" date +%Y%m%d_%H%M)_CLOUD.tar.gz"
+    local full_pkg="$BACKUP_DIR/$cb_bname"
+    [ "$quiet" -eq 0 ] && info "正在打包: $cb_bname ..."
+
+    if ! pack_user_data "$full_pkg"; then
+        log_cloud_backup "[ERR] 打包失败 ($cb_bname): $PACK_LAST_ERR"
+        [ "$quiet" -eq 0 ] && error "打包失败: $PACK_LAST_ERR"
+        return 1
+    fi
+
+    local pkg_size note=""
+    pkg_size=$(du -h "$full_pkg" 2>/dev/null | cut -f1)
+    [ "$PACK_WARN" -eq 1 ] && note=" (打包期间有在线聊天写入，已容错校验通过)"
+    [ "$quiet" -eq 0 ] && success "本地打包完成: $cb_bname ($pkg_size)$note"
+
+    [ "$quiet" -eq 0 ] && info "正在上传至 ${cb_remote}:${CLOUD_PATH}/ ..."
+    local rclone_err up_rc
+    if [ "$quiet" -eq 0 ]; then
+        rclone copy "$full_pkg" "${cb_remote}:${CLOUD_PATH}/" --progress
+        up_rc=$?
+    else
+        rclone_err=$(rclone copy "$full_pkg" "${cb_remote}:${CLOUD_PATH}/" 2>&1)
+        up_rc=$?
+    fi
+
+    local ret=0
+    if [ $up_rc -eq 0 ]; then
+        cleanup_cloud_backups "$cb_remote" "$CLOUD_PATH"
+        log_cloud_backup "[OK] 上传成功: $cb_bname ($pkg_size) -> ${cb_remote}:${CLOUD_PATH}/${note} | ${CLOUD_CLEAN_SUMMARY}"
+        [ "$quiet" -eq 0 ] && success "云端上传完成！${CLOUD_CLEAN_SUMMARY}"
+    else
+        local err_brief
+        err_brief=$(echo "$rclone_err" | tail -n 2 | tr '\n' ' ' | head -c 200)
+        log_cloud_backup "[ERR] 上传失败: $cb_bname -> ${cb_remote}:${CLOUD_PATH}/ (${err_brief:-exit=$up_rc})"
+        [ "$quiet" -eq 0 ] && error "云端上传失败，未触发云端旧包清理"
+        ret=1
+    fi
+
+    cleanup_old_backups "CLOUD"
+    cleanup_old_backups "AUTO"
+    return $ret
+}
+
+# 读取超长单行 token（临时关闭 Linux 终端 icanon 4095 字节行缓冲上限，防止 OneDrive 超长 JSON 截断）
+read_long_token() {
+    local prompt="$1"
+    local raw=""
+    if [ -t 0 ] && command -v stty &>/dev/null; then
+        local saved_stty
+        saved_stty=$(stty -g 2>/dev/null)
+        printf '%s' "$prompt" >&2
+        trap 'stty "$saved_stty" 2>/dev/null' INT TERM
+        stty -icanon icrnl 2>/dev/null
+        IFS= read -r raw
+        stty "$saved_stty" 2>/dev/null
+        trap - INT TERM
+        echo >&2
+    else
+        read -r -p "$prompt" raw
+    fi
+    printf '%s' "$raw" | tr -d '\r' | sed -n 's/^[^{]*\({.*}\)[^}]*$/\1/p'
+}
+
+cloud_menu() {
+    while true; do
+        clear
+        echo -e "=============================================================="
+        echo -e "   云端备份管理 [实例 $CURRENT_INSTANCE]"
+        echo -e "=============================================================="
+        if command -v rclone &> /dev/null; then
+            echo -e "rclone 状态: ${GREEN}● 已安装${NC} ($(rclone version 2>/dev/null | head -1 | awk '{print $2}'))"
+        else
+            echo -e "rclone 状态: ${RED}✗ 未安装${NC}"
+        fi
+
+        local all_remotes active_remote
+        all_remotes=$(list_rclone_remotes)
+        active_remote=$(get_rclone_remote)
+        if [ -n "$all_remotes" ]; then
+            echo -e "已配置云盘:"
+            while IFS= read -r r; do
+                [ -z "$r" ] && continue
+                local label=""
+                case "$r" in
+                    *-gdrive)   label="Google Drive" ;;
+                    *-onedrive) label="OneDrive" ;;
+                esac
+                if [ "$r" == "$active_remote" ]; then
+                    echo -e "  ${GREEN}● $label${NC} (remote: $r) ${YELLOW}[活跃]${NC}"
+                else
+                    echo -e "  ○ $label (remote: $r)"
+                fi
+            done <<< "$all_remotes"
+        else
+            echo -e "云盘配置: ${YELLOW}未配置${NC}"
+        fi
+
+        echo -e "云端目录: ${CYAN}$CLOUD_PATH${NC}"
+        echo -e "留档规则: ${CYAN}每月 7 / 17 / 27 号永久留档(无上限) + 最新 1 份日常滚动包${NC}"
+
+        local cron_line
+        cron_line=$(get_cloud_cron_line "$CURRENT_INSTANCE")
+        if [ -n "$cron_line" ]; then
+            local ct_local ct_bj
+            ct_local=$(echo "$cron_line" | awk '{print $2}')
+            ct_bj=$(local_to_bj_hour "$ct_local")
+            echo -e "定时上传: ${GREEN}每天 ${ct_bj}:00 (北京时间) 自动备份上传${NC}"
+            if [ -z "$active_remote" ]; then
+                echo -e "${RED}⚠ 定时上传任务存在但本实例尚未配置云盘，备份不会上传${NC}"
+                echo -e "${RED}  请进入 [2. 配置云盘] 完成配置，或 [6. 定时自动上传] 关闭任务${NC}"
+            fi
+        else
+            echo -e "定时上传: ${RED}未启用${NC}"
+        fi
+
+        if [ -f "$CLOUD_LOG_FILE" ]; then
+            local last_log
+            last_log=$(tail -n 1 "$CLOUD_LOG_FILE")
+            [ -n "$last_log" ] && echo -e "最近执行: ${YELLOW}${last_log}${NC}"
+        fi
+
+        echo -e "--------------------------------------------------------------"
+        echo -e "  1. 安装 rclone"
+        echo -e "  2. 配置云盘 (Google Drive / OneDrive)"
+        echo -e "  3. 手动上传本地备份到云盘"
+        echo -e "  4. 查看云端备份"
+        echo -e "  5. 从云端下载备份"
+        echo -e "  6. 定时自动上传设置"
+        echo -e "  7. 删除云盘配置"
+        echo -e "  8. 修改云端文件夹名"
+        echo -e "  9. 切换活跃云盘（同时配置两个时使用）"
+        echo -e " 10. 立即执行一次自动云备份 / 查看备份日志"
+        echo -e "--------------------------------------------------------------"
+        echo -e "  0. 返回上级"
+        echo -e "=============================================================="
+        echo ""
+        read -p " 请选择: " opt
+
+        case $opt in
+            1)
+                if command -v rclone &> /dev/null; then
+                    warn "rclone 已安装"
+                else
+                    check_dependencies
+                    info "正在安装 rclone..."
+                    curl -fsSL https://rclone.org/install.sh | bash
+                    command -v rclone &> /dev/null && success "rclone 安装完成" || error "rclone 安装失败，请检查网络"
+                fi
+                ;;
+            2)
+                if ! command -v rclone &> /dev/null; then
+                    error "请先安装 rclone (选项 1)"; read -p "按回车继续..."; continue
+                fi
+                echo -e "--------------------------------------------------------------"
+                echo -e "请选择网盘类型:"
+                echo -e "  1. Google Drive"
+                echo -e "  2. OneDrive"
+                echo -e "--------------------------------------------------------------"
+                read -p "选择 [1/2]: " cloud_type
+                local remote_name="" drive_type=""
+                case $cloud_type in
+                    1) remote_name="st${CURRENT_INSTANCE}-gdrive"; drive_type="drive" ;;
+                    2) remote_name="st${CURRENT_INSTANCE}-onedrive"; drive_type="onedrive" ;;
+                    *) error "无效选择"; read -p "按回车继续..."; continue ;;
+                esac
+                if rclone listremotes 2>/dev/null | grep -qx "${remote_name}:"; then
+                    warn "已存在 $remote_name 配置"
+                    read -p "确认覆盖现有配置? (y/n): " ow
+                    if [ "$ow" != "y" ]; then
+                        info "已取消，保留原配置"
+                        read -p "按回车继续..."; continue
+                    fi
+                    rclone config delete "$remote_name" 2>/dev/null
+                fi
+                if [ -z "$DISPLAY" ] && ! command -v xdg-open &> /dev/null; then
+                    local ssh_ip ipv4 ipv6 server_ip ssh_user
+                    ssh_user="${SUDO_USER:-root}"
+                    ssh_ip=$(echo "$SSH_CONNECTION" | awk '{print $3}')
+                    ipv4=$(curl -s4 --connect-timeout 3 ip.sb 2>/dev/null || curl -s4 --connect-timeout 3 ifconfig.me 2>/dev/null)
+                    [ -z "$ipv4" ] && ipv4=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v '^127\.' | head -1)
+                    ipv6=$(curl -s6 --connect-timeout 3 ip.sb 2>/dev/null || curl -s6 --connect-timeout 3 ifconfig.me 2>/dev/null)
+                    [ -z "$ipv6" ] && ipv6=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep ':' | grep -vE '^(fe80|::1)' | head -1)
+
+                    if [ -n "$ssh_ip" ]; then
+                        server_ip="$ssh_ip"
+                    elif [ -n "$ipv4" ] && [ -n "$ipv6" ]; then
+                        echo -e "${CYAN}检测到服务器同时有 IPv4 与 IPv6 地址${NC}"
+                        echo -e "  1. IPv4: ${GREEN}$ipv4${NC}"
+                        echo -e "  2. IPv6: ${GREEN}$ipv6${NC}"
+                        read -p "SSH 端口转发使用哪个? [1/2, 默认 1]: " ip_choice
+                        case "$ip_choice" in
+                            2) server_ip="$ipv6" ;;
+                            *) server_ip="$ipv4" ;;
+                        esac
+                    elif [ -n "$ipv4" ]; then
+                        server_ip="$ipv4"
+                    elif [ -n "$ipv6" ]; then
+                        server_ip="$ipv6"
+                        info "未检测到 IPv4 地址，使用 IPv6"
+                    else
+                        server_ip="你的服务器IP"
+                        warn "未能自动检测到服务器 IP，请在 ssh 命令里手填"
+                    fi
+                    echo -e "${CYAN}==============================================================${NC}"
+                    echo -e "${CYAN}  检测到无图形界面的服务器，请选择授权方式${NC}"
+                    echo -e "${CYAN}==============================================================${NC}"
+                    echo ""
+                    echo -e "  ${GREEN}1.${NC} SSH 端口转发（${YELLOW}推荐，无需本地装 rclone${NC}）"
+                    echo -e "  ${GREEN}2.${NC} 本地电脑运行 rclone authorize（支持超长 OneDrive Token 粘贴）"
+                    echo ""
+                    read -p "选择 [1/2]: " auth_method
+                    case $auth_method in
+                        1)
+                            echo ""
+                            echo -e "${YELLOW}请按以下步骤操作：${NC}"
+                            echo -e "  1. 本地新开一个终端运行: ${CYAN}ssh -L 53682:127.0.0.1:53682 ${ssh_user}@${server_ip}${NC}"
+                            echo -e "  2. 保持该终端不关闭，回到这里按回车"
+                            echo -e "  3. 在本地浏览器打开 rclone 显示的 http://127.0.0.1:53682/... 链接完成授权"
+                            read -p "按回车继续..."
+                            rclone config create "$remote_name" "$drive_type" 2>&1
+                            ;;
+                        2)
+                            echo ""
+                            echo -e "${YELLOW}请在你的本地电脑终端运行：${NC}"
+                            echo -e "  ${CYAN}rclone authorize \"${drive_type}\"${NC}"
+                            echo -e "浏览器授权完成后，复制终端里 Paste the following 下方那整段 ${YELLOW}{...} JSON${NC}"
+                            echo -e "${CYAN}(已开启防 4096 字节截断模式，请一次性直接粘贴完整 JSON 后按回车)${NC}"
+                            local token_json
+                            token_json=$(read_long_token "请粘贴 token JSON: ")
+                            if [ -z "$token_json" ] || ! echo "$token_json" | grep -q '"access_token"'; then
+                                error "token 格式不正确（未识别到完整的 access_token JSON）"
+                                read -p "按回车继续..."; continue
+                            fi
+                            info "正在创建云盘配置（若 OneDrive 询问盘符，直接按默认提示回车即可）..."
+                            rclone config create "$remote_name" "$drive_type" token "$token_json"
+                            ;;
+                        *) error "无效选择"; read -p "按回车继续..."; continue ;;
+                    esac
+                else
+                    read -p "按回车开始配置..."
+                    rclone config create "$remote_name" "$drive_type" 2>&1
+                fi
+                if rclone listremotes 2>/dev/null | grep -qx "${remote_name}:"; then
+                    echo "$remote_name" > "$ACTIVE_REMOTE_FILE"
+                    success "云盘配置完成并已设为活跃云盘: $remote_name"
+                    info "测试云端连接..."
+                    if rclone mkdir "${remote_name}:${CLOUD_PATH}"; then
+                        success "连接成功，已就绪云端目录: ${CLOUD_PATH}"
+                    else
+                        warn "连接测试失败（若为 OneDrive 未绑定 drive_id，可运行 rclone config reconnect ${remote_name}: 修复）"
+                    fi
+                else
+                    error "配置失败"
+                fi
+                ;;
+            3)
+                local remote
+                remote=$(get_rclone_remote)
+                if [ -z "$remote" ]; then error "请先配置云盘 (选项 2)"; read -p "按回车继续..."; continue; fi
+                local local_files=()
+                mapfile -t local_files < <(ls -t "$BACKUP_DIR"/*.tar.gz 2>/dev/null)
+                if [ ${#local_files[@]} -eq 0 ]; then warn "暂无本地备份"; read -p "按回车继续..."; continue; fi
+                echo -e "--------------------------------------------------------------"
+                echo -e "选择要上传的备份:"
+                local idx=1 f
+                for f in "${local_files[@]}"; do
+                    echo -e "  $idx. $(basename "$f") ($(du -h "$f" | cut -f1))"
+                    ((idx++))
+                done
+                echo -e "  0. 取消"
+                read -p "选择: " sel
+                if [ "$sel" == "0" ] || [ -z "$sel" ]; then continue; fi
+                if [[ "$sel" =~ ^[0-9]+$ ]]; then
+                    local fidx=$((sel-1))
+                    if [ $fidx -ge 0 ] && [ $fidx -lt ${#local_files[@]} ]; then
+                        local upload_file="${local_files[$fidx]}"
+                        info "正在上传: $(basename "$upload_file") -> ${remote}:${CLOUD_PATH}/"
+                        rclone copy "$upload_file" "${remote}:${CLOUD_PATH}/" --progress && \
+                            success "上传完成" || error "上传失败"
+                    else error "无效选择"; fi
+                else
+                    error "无效选择"
+                fi
+                ;;
+            4)
+                local remote
+                remote=$(get_rclone_remote)
+                if [ -z "$remote" ]; then error "请先配置云盘 (选项 2)"; read -p "按回车继续..."; continue; fi
+                echo -e "--------------------------------------------------------------"
+                echo -e "${CYAN}=== 云端备份列表 (${remote}:${CLOUD_PATH}/) ===${NC}"
+                echo ""
+                local lsf_output lsf_rc
+                lsf_output=$(rclone lsf "${remote}:${CLOUD_PATH}/" --format "tsp" 2>&1)
+                lsf_rc=$?
+                if [ $lsf_rc -ne 0 ]; then
+                    warn "云端连接失败或目录不存在"
+                    echo -e "${YELLOW}rclone 错误信息:${NC}"
+                    echo "$lsf_output" | head -5
+                elif [ -z "$lsf_output" ]; then
+                    warn "云端当前无备份文件"
+                else
+                    while IFS= read -r line; do
+                        echo -e "  $line"
+                    done <<< "$lsf_output"
+                fi
+                echo ""
+                ;;
+            5)
+                local remote
+                remote=$(get_rclone_remote)
+                if [ -z "$remote" ]; then error "请先配置云盘 (选项 2)"; read -p "按回车继续..."; continue; fi
+                local cloud_files=()
+                mapfile -t cloud_files < <(rclone lsf "${remote}:${CLOUD_PATH}/" --files-only 2>/dev/null)
+                if [ ${#cloud_files[@]} -eq 0 ]; then warn "云端无备份或连接失败"; read -p "按回车继续..."; continue; fi
+                echo -e "选择要下载的备份:"
+                local idx=1 f
+                for f in "${cloud_files[@]}"; do echo -e "  $idx. $f"; ((idx++)); done
+                echo -e "  0. 取消"
+                read -p "选择: " sel
+                if [ "$sel" == "0" ] || [ -z "$sel" ]; then continue; fi
+                if [[ "$sel" =~ ^[0-9]+$ ]]; then
+                    local fidx=$((sel-1))
+                    if [ $fidx -ge 0 ] && [ $fidx -lt ${#cloud_files[@]} ]; then
+                        mkdir -p "$BACKUP_DIR"
+                        info "正在下载: ${cloud_files[$fidx]}"
+                        rclone copy "${remote}:${CLOUD_PATH}/${cloud_files[$fidx]}" "$BACKUP_DIR/" --progress && \
+                            success "下载完成: $BACKUP_DIR/${cloud_files[$fidx]}" || error "下载失败"
+                    else error "无效选择"; fi
+                else
+                    error "无效选择"
+                fi
+                ;;
+            6)
+                local remote
+                remote=$(get_rclone_remote)
+                if [ -z "$remote" ]; then error "请先配置云盘 (选项 2)"; read -p "按回车继续..."; continue; fi
+                local cloud_cron_cmd="$ST_BIN --cloud-backup $CURRENT_INSTANCE"
+                local cron_line
+                cron_line=$(get_cloud_cron_line "$CURRENT_INSTANCE")
+                echo -e "--------------------------------------------------------------"
+                echo -e "留档规则说明：每天准点打包上传后，自动清理过期的普通日备份，"
+                echo -e "网盘永久保留所有 ${CYAN}每月 7 号、17 号、27 号${NC} 的存档（无数量上限）"
+                echo -e "外加 ${CYAN}最新 1 份${NC} 日常救急滚动包。"
+                echo -e "--------------------------------------------------------------"
+                if [ -n "$cron_line" ]; then
+                    local ct_local ct_bj
+                    ct_local=$(echo "$cron_line" | awk '{print $2}')
+                    ct_bj=$(local_to_bj_hour "$ct_local")
+                    echo -e "当前状态: ${GREEN}每天 ${ct_bj}:00 (北京时间) 自动上传${NC}"
+                    echo -e "  1. 修改时间  2. 关闭自动上传  0. 取消"
+                    read -p "选择: " copt
+                    case $copt in
+                        1) read -p "小时 (0-23, 北京时间): " h
+                           if [[ "$h" =~ ^[0-9]+$ ]] && [ "$h" -ge 0 ] && [ "$h" -le 23 ]; then
+                               local h_local
+                               h_local=$(bj_to_local_hour "$h")
+                               clean_cloud_cron "$CURRENT_INSTANCE"
+                               (crontab -l 2>/dev/null; echo "0 $h_local * * * $cloud_cron_cmd") | crontab -
+                               success "已设置: 每天 ${h}:00 (北京时间) 自动备份上传"
+                           else error "无效输入"; fi ;;
+                        2) clean_cloud_cron "$CURRENT_INSTANCE"
+                           success "已关闭自动上传" ;;
+                    esac
+                else
+                    echo -e "当前状态: ${RED}未启用${NC}"
+                    read -p "每天上传小时 (0-23, 北京时间, 直接回车取消): " h
+                    if [ -n "$h" ]; then
+                        if [[ "$h" =~ ^[0-9]+$ ]] && [ "$h" -ge 0 ] && [ "$h" -le 23 ]; then
+                            local h_local
+                            h_local=$(bj_to_local_hour "$h")
+                            clean_cloud_cron "$CURRENT_INSTANCE"
+                            (crontab -l 2>/dev/null; echo "0 $h_local * * * $cloud_cron_cmd") | crontab -
+                            success "已设置: 每天 ${h}:00 (北京时间) 自动备份上传"
+                        else
+                            error "无效输入"
+                        fi
+                    fi
+                fi
+                ;;
+            7)
+                local remotes_list
+                remotes_list=$(list_rclone_remotes)
+                if [ -z "$remotes_list" ]; then
+                    warn "无云盘配置"
+                else
+                    local remote_count target_remote=""
+                    remote_count=$(echo "$remotes_list" | wc -l)
+                    if [ "$remote_count" -eq 1 ]; then
+                        target_remote="$remotes_list"
+                    else
+                        echo -e "已配置云盘:"
+                        local i=1 r
+                        local -a rmarr=()
+                        while IFS= read -r r; do
+                            rmarr+=("$r")
+                            echo -e "  $i. $r"
+                            ((i++))
+                        done <<< "$remotes_list"
+                        echo -e "  0. 取消"
+                        read -p "要删除哪一个? " del_sel
+                        if [[ "$del_sel" =~ ^[1-9][0-9]*$ ]] && [ "$del_sel" -le "${#rmarr[@]}" ]; then
+                            target_remote="${rmarr[$((del_sel-1))]}"
+                        fi
+                    fi
+                    if [ -n "$target_remote" ]; then
+                        read -p "确认删除云盘配置 ($target_remote)? (y/n): " c
+                        if [ "$c" == "y" ]; then
+                            rclone config delete "$target_remote"
+                            if [ -f "$ACTIVE_REMOTE_FILE" ] && [ "$(cat "$ACTIVE_REMOTE_FILE")" == "$target_remote" ]; then
+                                rm -f "$ACTIVE_REMOTE_FILE"
+                            fi
+                            if [ -z "$(list_rclone_remotes)" ]; then
+                                clean_cloud_cron "$CURRENT_INSTANCE"
+                                info "本实例已无任何云盘配置，已同步关闭定时自动上传"
+                            fi
+                            success "云盘配置已删除: $target_remote"
+                        fi
+                    fi
+                fi
+                ;;
+            8)
+                echo -e "当前云端文件夹: ${CYAN}${CLOUD_PATH}${NC}"
+                read -p "请输入新的文件夹名 (直接回车取消): " new_path
+                if [ -n "$new_path" ]; then
+                    CLOUD_PATH="$new_path"
+                    echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+                    success "云端文件夹已改为: $CLOUD_PATH"
+                fi
+                ;;
+            9)
+                local remotes_list
+                remotes_list=$(list_rclone_remotes)
+                if [ -z "$remotes_list" ]; then
+                    warn "尚未配置云盘"
+                else
+                    local cur_active
+                    cur_active=$(get_rclone_remote)
+                    echo -e "当前活跃: ${GREEN}${cur_active:-无}${NC}"
+                    echo -e "可选云盘:"
+                    local i=1 r
+                    local -a rmarr=()
+                    while IFS= read -r r; do
+                        rmarr+=("$r")
+                        echo -e "  $i. $r"
+                        ((i++))
+                    done <<< "$remotes_list"
+                    echo -e "  0. 取消"
+                    read -p "切换到? " sw_sel
+                    if [[ "$sw_sel" =~ ^[1-9][0-9]*$ ]] && [ "$sw_sel" -le "${#rmarr[@]}" ]; then
+                        echo "${rmarr[$((sw_sel-1))]}" > "$ACTIVE_REMOTE_FILE"
+                        success "已切换活跃云盘: ${rmarr[$((sw_sel-1))]}"
+                    fi
+                fi
+                ;;
+            10)
+                echo -e "--------------------------------------------------------------"
+                echo -e "  1. 立即执行一次自动云备份（打包 + 上传 + 按 7/17/27 规则清理旧日常包）"
+                echo -e "  2. 查看最近自动备份日志 ($CLOUD_LOG_FILE)"
+                echo -e "  0. 返回"
+                echo -e "--------------------------------------------------------------"
+                read -p "选择: " t_sel
+                case "$t_sel" in
+                    1) run_cloud_backup_job 0 ;;
+                    2)
+                        echo -e "--------------------------------------------------------------"
+                        if [ -f "$CLOUD_LOG_FILE" ]; then
+                            tail -n 30 "$CLOUD_LOG_FILE"
+                        else
+                            warn "尚无自动云备份日志记录"
+                        fi
+                        echo -e "--------------------------------------------------------------"
+                        ;;
+                esac
+                ;;
+            0) return ;;
+        esac
+        read -p "按回车继续..."
+    done
+}
+
+data_menu() {
+    while true; do
+        clear
+        echo -e "=============================================================="
+        echo -e "   备份与数据管理 [实例 $CURRENT_INSTANCE]"
+        echo -e "=============================================================="
+        [ ! -d "$BACKUP_DIR" ] && mkdir -p "$BACKUP_DIR"
+        local files=()
+        mapfile -t files < <(ls -t "$BACKUP_DIR"/*.tar.gz 2>/dev/null)
+        echo -e "  1. 创建新备份"
+        echo -e "--------------------------------------------------------------"
+        if [ ${#files[@]} -eq 0 ]; then
+            echo -e "  (暂无备份文件)"
+        else
+            local i=0 file f_name f_size f_time mark
+            for file in "${files[@]}"; do
+                f_name=$(basename "$file")
+                f_size=$(du -h "$file" | cut -f1)
+                f_time=$(TZ="$BJ_TZ" date -r "$file" "+%Y-%m-%d %H:%M")
+                mark=""
+                [[ "$f_name" == *_AUTO.tar.gz ]] && mark="（自动备份）"
+                [[ "$f_name" == *_CLOUD.tar.gz ]] && mark="（定时云备份）"
+                echo -e "  $((i+2)). $f_name"
+                echo -e "     >> 大小: $f_size  |  时间: $f_time${mark}"
+                echo -e "--------------------------------------------------------------"
+                ((i++))
+            done
+        fi
+        echo -e "  0. 返回主菜单"
+        echo -e "--------------------------------------------------------------"
+        echo -e "  c. ☁ 云端备份管理"
+        echo -e "=============================================================="
+        echo ""
+        read -p " 请选择: " choice
+        if [ "$choice" == "0" ]; then return; fi
+        if [ "$choice" == "c" ] || [ "$choice" == "C" ]; then cloud_menu; continue; fi
+        if [ "$choice" == "1" ]; then
+            local bname="ST${CURRENT_INSTANCE}_Backup_$(TZ="$BJ_TZ" date +%Y%m%d_%H%M).tar.gz"
+            if [ -d "$ST_DIR/data/default-user" ]; then
+                if pack_user_data "$BACKUP_DIR/$bname"; then
+                    success "备份已创建: $bname"
+                    read -p "上传到其他机器 (SCP)? (y/n): " up
+                    [ "$up" == "y" ] && perform_scp_upload "$BACKUP_DIR/$bname"
+                else
+                    error "备份失败: $PACK_LAST_ERR"
+                fi
+            else
+                error "数据目录不存在: $ST_DIR/data/default-user"
+            fi
+            read -p "按回车继续..."; continue
+        fi
+        if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
+            warn "无效输入"
+            read -p "按回车继续..."; continue
+        fi
+        local idx=$((choice-2))
+        if [ $idx -ge 0 ] && [ $idx -lt ${#files[@]} ]; then
+            local target="${files[$idx]}"
+            echo -e "选中: ${GREEN}$(basename "$target")${NC}"
+            echo -e "  1. 恢复数据  2. 远程上传(SCP)  3. 删除  0. 取消"
+            read -p "操作: " act
+            case $act in
+                1) echo -e "${RED}警告：将覆盖当前实例的用户数据！${NC}"
+                   read -p "确认? (y/n): " c
+                   if [ "$c" == "y" ]; then
+                       if ! tar -tf "$target" >/dev/null 2>&1; then
+                           error "备份包损坏，无法读取"
+                       elif ! tar -tf "$target" 2>/dev/null | grep -qE "^(default-user|_storage)/"; then
+                           error "备份包结构不正确（未找到 default-user 目录），已取消恢复"
+                       else
+                           systemctl stop "$SERVICE_NAME"
+                           local data_root="$ST_DIR/data"
+                           local data_bak="${ST_DIR}/data.restore_old"
+                           rm -rf "$data_bak"
+                           [ -d "$data_root" ] && mv "$data_root" "$data_bak"
+                           mkdir -p "$data_root"
+                           if tar -xf "$target" -C "$data_root"; then
+                               rm -rf "$data_bak"
+                               success "恢复成功"
+                           else
+                               error "解压失败，正在回滚原数据..."
+                               rm -rf "$data_root"
+                               [ -d "$data_bak" ] && mv "$data_bak" "$data_root"
+                               warn "已回滚，原数据未受影响"
+                           fi
+                           systemctl start "$SERVICE_NAME"
+                       fi
+                   fi ;;
+                2) perform_scp_upload "$target" ;;
+                3) rm -f "$target"; success "已删除" ;;
+            esac
+            read -p "按回车继续..."
+        fi
+    done
+}
+
+# 时区切换前预换算本机 crontab 中的 st/stx 小时数（避免切换整机时区后既有定时任务偏移 8 小时）
+calibrate_timezone_shanghai() {
+    local cur_tz=""
+    cur_tz=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null)
+    if [ "$cur_tz" == "$BJ_TZ" ]; then
+        systemctl restart cron 2>/dev/null
+        success "当前系统时区已是 $BJ_TZ（已同步刷新 cron 服务）"
+        return 0
+    fi
+
+    local old_cron new_cron="" line m h rest bj_h converted=0
+    old_cron=$(crontab -l 2>/dev/null || true)
+    if [ -n "$old_cron" ]; then
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^0[[:space:]]+([0-9]+)[[:space:]]+\*[[:space:]]+\*[[:space:]]+\*[[:space:]]+(.*)$ ]]; then
+                h="${BASH_REMATCH[1]}"
+                rest="${BASH_REMATCH[2]}"
+                if [[ "$rest" =~ (systemctl[[:space:]]+restart[[:space:]]+st[0-9]*\.service|--cloud-backup([[:space:]]+[0-9]+)?)[[:space:]]*$ ]]; then
+                    bj_h=$(local_to_bj_hour "$h")
+                    line="0 $bj_h * * * $rest"
+                    ((converted++))
+                fi
+            fi
+            new_cron+="${line}"$'\n'
+        done <<< "$old_cron"
+    fi
+
+    if timedatectl set-timezone "$BJ_TZ"; then
+        if [ $converted -gt 0 ]; then
+            printf '%s' "$new_cron" | crontab - 2>/dev/null
+            info "已自动对齐 $converted 条酒馆定时任务的触发时间"
+        fi
+        systemctl restart cron 2>/dev/null
+        success "系统时区已校准为 $BJ_TZ"
+    else
+        error "时区校准失败"
+        return 1
+    fi
+}
+
+# 定时重启
+cron_menu() {
+    check_dependencies
+    local cron_cmd="systemctl restart $SERVICE_NAME"
+    while true; do
+        clear
+        echo -e "=============================================================="
+        echo -e "   定时重启配置 [实例 $CURRENT_INSTANCE]"
+        echo -e "=============================================================="
+        echo -e "当前时间: $(TZ="$BJ_TZ" date "+%Y-%m-%d %H:%M:%S") (北京时间)"
+        if crontab -l 2>/dev/null | grep -qF "$cron_cmd"; then
+            local t_local t_bj
+            t_local=$(crontab -l 2>/dev/null | grep -F "$cron_cmd" | head -1 | awk '{print $2}')
+            t_bj=$(local_to_bj_hour "$t_local")
+            echo -e "当前配置: ${GREEN}每天 ${t_bj}:00 (北京时间) 自动重启${NC}"
+        else
+            echo -e "当前配置: ${RED}未启用${NC}"
+        fi
+        echo -e "--------------------------------------------------------------"
+        echo -e "  1. 设置重启时间"
+        echo -e "  2. 关闭定时重启"
+        echo -e "  3. 校准系统时区 (Asia/Shanghai，自动对齐已有酒馆定时任务)"
+        echo -e "--------------------------------------------------------------"
+        echo -e "  0. 返回主菜单"
+        echo -e "=============================================================="
+        echo ""
+        read -p " 请选择: " opt
+        case $opt in
+            1) read -p "小时 (0-23, 北京时间): " h
+               if ! [[ "$h" =~ ^[0-9]+$ ]] || [ "$h" -lt 0 ] || [ "$h" -gt 23 ]; then
+                   error "无效输入"
+               else
+                   local h_local
+                   h_local=$(bj_to_local_hour "$h")
+                   (crontab -l 2>/dev/null | grep -vF "$cron_cmd"; echo "0 $h_local * * * $cron_cmd") | crontab -
+                   success "已设置: 每天 ${h}:00 (北京时间)"
+               fi ;;
+            2) crontab -l 2>/dev/null | grep -vF "$cron_cmd" | crontab -; success "已关闭" ;;
+            3)
+                warn "此操作会修改整机时区为 Asia/Shanghai（酒馆定时任务会自动重算保持北京时间不变）"
+                read -p "确认继续? (y/n): " c
+                if [ "$c" == "y" ]; then
+                    calibrate_timezone_shanghai
+                else
+                    info "已取消"
+                fi
+                ;;
+            0) return ;;
+        esac
+        read -p "按回车继续..."
+    done
+}
+
+# 版本管理（全程使用子 shell 隔离目录切换，防止污染主脚本工作目录）
+list_recent_tags_5() {
+    (
+        cd "$ST_DIR" || exit 1
+        git fetch --tags --quiet 2>/dev/null
+        git tag -l | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 5
+    )
+}
+
+get_current_version_label() {
+    (
+        cd "$ST_DIR" || exit 1
+        local br nearest_tag hash
+        br=$(git symbolic-ref --short -q HEAD 2>/dev/null)
+        nearest_tag=$(git describe --tags --abbrev=0 2>/dev/null)
+        hash=$(git rev-parse --short HEAD 2>/dev/null)
+        if [ -n "$br" ] && [ -n "$nearest_tag" ]; then
+            echo "$br / $nearest_tag ($hash)"
+        elif [ -n "$nearest_tag" ]; then
+            echo "固定Tag $nearest_tag ($hash)"
+        else
+            echo "${br:+$br / }$hash"
+        fi
+    )
+}
+
+switch_to_tag() {
+    local tag="$1"
+    [ -z "$tag" ] && return 1
+    create_backup_auto
+    systemctl stop "$SERVICE_NAME" >/dev/null 2>&1
+    local npm_bin
+    npm_bin=$(resolve_npm_bin)
+
+    if ! (
+        cd "$ST_DIR" || { error "进入安装目录失败"; exit 1; }
+        git fetch --tags --quiet
+        git reset --hard --quiet
+        git clean -fd --quiet
+        git rev-parse "$tag" >/dev/null 2>&1 || { error "找不到 tag：$tag"; exit 1; }
+        git checkout -f "$tag" >/dev/null 2>&1 || { error "checkout 失败"; exit 1; }
+        info "安装依赖..."
+        "$npm_bin" install --no-audit --no-fund --omit=dev --quiet || { error "npm install 失败"; exit 1; }
+    ); then
+        systemctl start "$SERVICE_NAME" >/dev/null 2>&1
+        warn "切换失败，已尝试重新拉起原服务"
+        return 1
+    fi
+
+    systemctl start "$SERVICE_NAME" >/dev/null 2>&1
+    sleep 2
+    check_status && success "已切换并启动：$tag" || error "启动失败，请查看日志"
+}
+
+back_to_branch_latest() {
+    local branch="${1:-release}"
+    create_backup_auto
+    systemctl stop "$SERVICE_NAME" >/dev/null 2>&1
+    local npm_bin
+    npm_bin=$(resolve_npm_bin)
+
+    if ! (
+        cd "$ST_DIR" || { error "进入安装目录失败"; exit 1; }
+        git fetch --all --prune --quiet || { error "git fetch 失败"; exit 1; }
+        git reset --hard --quiet
+        git clean -fd --quiet
+        git checkout -f "$branch" >/dev/null 2>&1 || { error "切换分支失败：$branch"; exit 1; }
+        git reset --hard "origin/$branch" --quiet || git pull --quiet || { error "更新分支失败"; exit 1; }
+        info "安装依赖..."
+        "$npm_bin" install --no-audit --no-fund --omit=dev --quiet || { error "npm install 失败"; exit 1; }
+    ); then
+        systemctl start "$SERVICE_NAME" >/dev/null 2>&1
+        warn "切换分支失败，已尝试重新拉起原服务"
+        return 1
+    fi
+
+    systemctl start "$SERVICE_NAME" >/dev/null 2>&1
+    sleep 2
+    check_status && success "已无损切回 $branch 最新并启动" || error "启动失败，请查看日志"
+}
+
+version_menu() {
+    check_dependencies
+    if [ ! -d "$ST_DIR/.git" ]; then
+        error "未检测到 git 仓库：$ST_DIR"; read -p "按回车返回..."; return
+    fi
+    local current
+    current=$(get_current_version_label)
+    local tags=() line
+    while IFS= read -r line; do
+        [ -n "$line" ] && tags+=("$line")
+    done < <(list_recent_tags_5)
+    clear
+    echo -e "=============================================================="
+    echo -e "   版本回退 / 无损切换分支 [实例 $CURRENT_INSTANCE]"
+    echo -e "=============================================================="
+    echo -e "当前版本: ${GREEN}$current${NC}"
+    echo -e "--------------------------------------------------------------"
+    echo -e "${YELLOW}提示：切换前会自动备份，保留全部用户数据与 config.yaml。${NC}"
+    echo -e "--------------------------------------------------------------"
+    if [ ${#tags[@]} -gt 0 ]; then
+        echo -e "回退到近期稳定 Tag（新 -> 旧）："
+        local idx=1 i
+        for ((i=${#tags[@]}-1; i>=0; i--)); do
+            echo -e "  $idx) ${tags[$i]}"; ((idx++))
+        done
+        echo -e "--------------------------------------------------------------"
+    else
+        warn "暂未获取到语义化 tag 列表，仍可直接切换下方分支"
+        echo -e "--------------------------------------------------------------"
+    fi
+    echo -e "  r) 无损切换到 release (稳定分支) 最新"
+    echo -e "  s) 无损切换到 staging (测试分支) 最新"
+    echo -e "  0) 返回主菜单"
+    echo -e "=============================================================="
+    read -p "请选择: " sel
+    case "$sel" in
+        0) return ;;
+        r|R) read -p "确认切换到 release 最新? (y/n): " c; [ "$c" == "y" ] && back_to_branch_latest "release"; read -p "按回车继续..."; return ;;
+        s|S) read -p "确认切换到 staging 最新? (y/n): " c; [ "$c" == "y" ] && back_to_branch_latest "staging"; read -p "按回车继续..."; return ;;
+        *)
+            if [ ${#tags[@]} -gt 0 ] && [[ "$sel" =~ ^[0-9]+$ ]] && [ "$sel" -ge 1 ] && [ "$sel" -le "${#tags[@]}" ]; then
+                local pick=$((sel-1))
+                local pick_index=$((${#tags[@]}-1-pick))
+                if [ $pick_index -ge 0 ] && [ $pick_index -lt ${#tags[@]} ]; then
+                    local target_tag="${tags[$pick_index]}"
+                    read -p "确认切换到 ${target_tag}? (y/n): " c
+                    [ "$c" == "y" ] && switch_to_tag "$target_tag"
+                    read -p "按回车继续..."; return
+                fi
+            fi
+            warn "输入无效"; read -p "按回车继续..." ;;
+    esac
+}
+
+# Caddy 域名反代管理
+caddy_menu() {
+    local CADDYFILE="/etc/caddy/Caddyfile"
+    while true; do
+        clear
+        echo -e "=============================================================="
+        echo -e "   域名反代配置 (Caddy) [实例 $CURRENT_INSTANCE]"
+        echo -e "=============================================================="
+        if command -v caddy &> /dev/null; then
+            local caddy_ver
+            caddy_ver=$(caddy version 2>/dev/null | awk '{print $1}')
+            if systemctl is-active --quiet caddy; then
+                echo -e "Caddy 状态: ${GREEN}● 运行中${NC} ($caddy_ver)"
+            else
+                echo -e "Caddy 状态: ${RED}● 已停止${NC} ($caddy_ver)"
+            fi
+        else
+            echo -e "Caddy 状态: ${RED}未安装${NC}"
+        fi
+        local current_domain="" st_port
+        st_port=$(get_st_port)
+        if [ -f "$CADDY_DOMAIN_FILE" ]; then
+            current_domain=$(cat "$CADDY_DOMAIN_FILE")
+        elif [ -f "$CADDYFILE" ]; then
+            current_domain=$(caddy_find_domain_by_port "$CADDYFILE" "$st_port")
+        fi
+        if [ -n "$current_domain" ]; then
+            echo -e "当前域名: ${GREEN}$current_domain${NC} -> localhost:$st_port"
+        else
+            echo -e "当前域名: ${YELLOW}未配置${NC}"
+        fi
+        echo -e "--------------------------------------------------------------"
+        echo -e "  1. 安装 Caddy"
+        echo -e "  2. 配置域名"
+        echo -e "  3. 查看当前配置"
+        echo -e "  4. 移除本实例域名配置"
+        echo -e "  5. 卸载 Caddy（整机移除）"
+        echo -e "--------------------------------------------------------------"
+        echo -e "  0. 返回主菜单"
+        echo -e "=============================================================="
+        echo ""
+        read -p " 请选择: " opt
+        case $opt in
+            1)
+                if command -v caddy &> /dev/null; then warn "Caddy 已安装"
+                else
+                    check_dependencies
+                    info "正在安装 Caddy..."
+                    DEBIAN_FRONTEND=noninteractive apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg -qq
+                    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | \
+                        gpg --batch --yes --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null
+                    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | \
+                        tee /etc/apt/sources.list.d/caddy-stable.list > /dev/null
+                    apt-get update -qq
+                    DEBIAN_FRONTEND=noninteractive apt-get install -y caddy -qq
+                    if command -v caddy &> /dev/null; then
+                        systemctl enable caddy > /dev/null 2>&1
+                        systemctl start caddy > /dev/null 2>&1
+                        success "Caddy 安装完成"
+                    else error "Caddy 安装失败，请检查网络与 apt 源"; fi
+                fi
+                ;;
+            2)
+                if ! command -v caddy &> /dev/null; then
+                    error "请先安装 Caddy (选项 1)"; read -p "按回车继续..."; continue
+                fi
+                local st_port domain other_holder
+                st_port=$(get_st_port)
+                echo -e "当前酒馆端口: ${CYAN}$st_port${NC}"
+                read -p "请输入域名 (如 st.example.com，直接回车取消): " domain
+                # 自动剥离用户误粘贴的 http(s):// 前缀和末尾斜杠
+                domain="${domain#https://}"
+                domain="${domain#http://}"
+                domain="${domain%%/*}"
+                if [ -z "$domain" ]; then
+                    info "已取消"
+                elif [[ "$domain" =~ [[:space:]\{\}\;\"\'\\] ]]; then
+                    error "域名格式不合法（包含空白或特殊符号）"
+                elif other_holder=$(domain_used_by_other_instance "$domain"); then
+                    error "域名 $domain 已被 ${other_holder} 绑定，请更换其它子域名"
+                else
+                    local old_domain=""
+                    [ -f "$CADDY_DOMAIN_FILE" ] && old_domain=$(cat "$CADDY_DOMAIN_FILE")
+
+                    if [ -f "$CADDYFILE" ] && [ "$domain" != "$old_domain" ] && grep -qE "^[[:space:]]*${domain}([[:space:],{]|$)" "$CADDYFILE" 2>/dev/null; then
+                        warn "Caddyfile 中已存在 $domain 的其它站点块"
+                        read -p "是否覆盖该域名的现有反代配置? (y/n): " ow_dom
+                        if [ "$ow_dom" != "y" ]; then
+                            info "已取消"
+                            read -p "按回车继续..."; continue
+                        fi
+                    fi
+
+                    mkdir -p /etc/caddy
+                    [ -f "$CADDYFILE" ] && cp "$CADDYFILE" "${CADDYFILE}.bak"
+
+                    local tmpfile tmpfile2
+                    tmpfile=$(mktemp)
+                    if [ -f "$CADDYFILE" ]; then
+                        caddy_strip_block "$CADDYFILE" "$old_domain" > "$tmpfile"
+                        if [ "$domain" != "$old_domain" ]; then
+                            tmpfile2=$(mktemp)
+                            caddy_strip_block "$tmpfile" "$domain" > "$tmpfile2"
+                            mv "$tmpfile2" "$tmpfile"
+                        fi
+                    fi
+                    [ -s "$tmpfile" ] && printf '\n' >> "$tmpfile"
+                    printf '%s {\n    reverse_proxy localhost:%s\n}\n' "$domain" "$st_port" >> "$tmpfile"
+
+                    if caddy validate --config "$tmpfile" --adapter caddyfile > /dev/null 2>&1; then
+                        mv "$tmpfile" "$CADDYFILE" && chmod 644 "$CADDYFILE"
+                        echo "$domain" > "$CADDY_DOMAIN_FILE"
+                        systemctl reload caddy 2>/dev/null || systemctl restart caddy
+                        success "域名配置完成: $domain -> localhost:$st_port"
+                        echo -e "${CYAN}提示：请确保 DNS 已解析到本机，Caddy 自动申请和续期 HTTPS${NC}"
+                    else
+                        rm -f "$tmpfile"
+                        error "Caddyfile 验证失败，原配置未改动"
+                    fi
+                fi
+                ;;
+            3)
+                if [ -f "$CADDYFILE" ]; then
+                    echo -e "${CYAN}=== Caddyfile 内容 ===${NC}"
+                    echo ""; cat "$CADDYFILE"; echo ""
+                    if command -v caddy &> /dev/null && systemctl is-active --quiet caddy; then
+                        echo -e "${GREEN}Caddy 运行中，HTTPS 证书由 Caddy 自动管理${NC}"
+                    fi
+                else warn "Caddyfile 不存在"; fi
+                ;;
+            4)
+                local rm_domain=""
+                if [ -f "$CADDY_DOMAIN_FILE" ]; then
+                    rm_domain=$(cat "$CADDY_DOMAIN_FILE")
+                elif [ -f "$CADDYFILE" ]; then
+                    rm_domain=$(caddy_find_domain_by_port "$CADDYFILE" "$(get_st_port)")
+                fi
+                if [ -n "$rm_domain" ] && grep -qF "$rm_domain" "$CADDYFILE" 2>/dev/null; then
+                    read -p "确认移除域名 ($rm_domain)? (y/n): " c
+                    if [ "$c" == "y" ]; then
+                        cp "$CADDYFILE" "${CADDYFILE}.bak"
+                        local tmpfile
+                        tmpfile=$(mktemp)
+                        caddy_strip_block "$CADDYFILE" "$rm_domain" > "$tmpfile"
+                        if caddy validate --config "$tmpfile" --adapter caddyfile > /dev/null 2>&1; then
+                            mv "$tmpfile" "$CADDYFILE" && chmod 644 "$CADDYFILE"
+                            rm -f "$CADDY_DOMAIN_FILE"
+                            systemctl reload caddy 2>/dev/null
+                            success "域名配置已移除（其它实例/域名不受影响）"
+                        else
+                            rm -f "$tmpfile"
+                            error "移除后配置验证失败，已保留原配置"
+                        fi
+                    fi
+                else
+                    rm -f "$CADDY_DOMAIN_FILE"
+                    warn "当前实例无已生效的域名配置"
+                fi
+                ;;
+            5)
+                if ! command -v caddy &> /dev/null; then warn "Caddy 未安装"
+                else
+                    echo -e "${RED}警告：卸载 Caddy 会影响本机所有酒馆实例及其它网站的反代服务！${NC}"
+                    echo -e "${YELLOW}如果只想取消当前实例的域名，请选 [4. 移除本实例域名配置]。${NC}"
+                    read -p "输入 'yes' 确认整机卸载 Caddy: " c
+                    if [ "$c" == "yes" ]; then
+                        systemctl stop caddy 2>/dev/null
+                        systemctl disable caddy 2>/dev/null
+                        DEBIAN_FRONTEND=noninteractive apt-get remove --purge -y caddy -qq
+                        rm -f /etc/apt/sources.list.d/caddy-stable.list
+                        rm -f /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+                        rm -f /etc/caddy/.st*_domain
+                        success "Caddy 已卸载"
+                    else
+                        info "已取消"
+                    fi
+                fi
+                ;;
+            0) return ;;
+        esac
+        read -p "按回车继续..."
+    done
+}
+
+# =================================================================
+# 多实例管理菜单
+# =================================================================
+
+instance_menu() {
+    while true; do
+        detect_instances
+        local saved_instance=$CURRENT_INSTANCE
+        clear
+        echo -e "=============================================================="
+        echo -e "   多实例管理"
+        echo -e "=============================================================="
+        echo -e "实例状态一览:"
+        echo -e "--------------------------------------------------------------"
+        local i
+        for i in $(seq 1 "$MAX_INSTANCES"); do
+            load_instance "$i"
+            if [ -f "$CONFIG_FILE" ]; then
+                local port
+                port=$(get_st_port)
+                if check_status; then
+                    echo -e "  实例 $i: ${GREEN}● 运行中${NC} (端口 $port, $ST_DIR)"
+                else
+                    echo -e "  实例 $i: ${RED}● 已停止${NC} (端口 $port, $ST_DIR)"
+                fi
+            else
+                echo -e "  实例 $i: ${YELLOW}— 未安装${NC}"
+            fi
+        done
+        load_instance "$saved_instance"
+        echo -e "--------------------------------------------------------------"
+        echo -e "  当前管理: ${CYAN}实例 $CURRENT_INSTANCE${NC}"
+        echo -e "--------------------------------------------------------------"
+        echo -e "  1. 创建新实例"
+        echo -e "  2. 切换管理实例"
+        echo -e "  3. 删除实例"
+        echo -e "--------------------------------------------------------------"
+        echo -e "  0. 返回主菜单"
+        echo -e "=============================================================="
+        echo ""
+        read -p " 请选择: " opt
+
+        case $opt in
+            1)
+                local next
+                next=$(get_next_slot)
+                if [ -z "$next" ]; then
+                    error "已达最大实例数 ($MAX_INSTANCES)"
+                    read -p "按回车继续..."; continue
+                fi
+                local old=$CURRENT_INSTANCE
+                load_instance "$next"
+                echo -e ""
+                echo -e "将创建 ${CYAN}实例 $next${NC}"
+                echo -e "  安装目录: ${CYAN}$ST_DIR${NC}"
+                echo -e "  服务名称: ${CYAN}$SERVICE_NAME${NC}"
+                read -p "确认创建? (y/n): " c
+                if [ "$c" == "y" ]; then
+                    if install_st; then
+                        success "当前已切换到管理实例 $CURRENT_INSTANCE"
+                    else
+                        warn "实例 $next 创建未完成"
+                        load_instance "$old"
+                    fi
+                else
+                    load_instance "$old"
+                fi
+                ;;
+            2)
+                detect_instances
+                if [ ${#INSTALLED_INSTANCES[@]} -le 1 ]; then
+                    warn "当前只有一个已安装实例，无需切换"
+                    read -p "按回车继续..."; continue
+                fi
+                echo -e "选择要管理的实例:"
+                for i in "${INSTALLED_INSTANCES[@]}"; do
+                    local mark=""
+                    [ "$i" == "$saved_instance" ] && mark=" ${CYAN}(当前)${NC}"
+                    load_instance "$i"
+                    echo -e "  $i. 实例 $i (端口 $(get_st_port))${mark}"
+                done
+                load_instance "$saved_instance"
+                read -p "输入实例编号: " sel
+                local valid=0
+                for i in "${INSTALLED_INSTANCES[@]}"; do
+                    [ "$sel" == "$i" ] && { valid=1; break; }
+                done
+                if [ $valid -eq 1 ]; then
+                    load_instance "$sel"
+                    success "已切换到管理实例 $sel"
+                else
+                    error "无效选择"
+                fi
+                ;;
+            3)
+                detect_instances
+                if [ ${#INSTALLED_INSTANCES[@]} -eq 0 ]; then
+                    warn "当前没有已安装的实例"
+                    read -p "按回车继续..."; continue
+                fi
+                echo -e "选择要删除的实例:"
+                for i in "${INSTALLED_INSTANCES[@]}"; do
+                    load_instance "$i"
+                    echo -e "  $i. 实例 $i (端口 $(get_st_port), $ST_DIR)"
+                done
+                load_instance "$saved_instance"
+                echo -e "  0. 取消"
+                read -p "选择: " sel
+                if [ "$sel" == "0" ] || [ -z "$sel" ]; then read -p "按回车继续..."; continue; fi
+                local valid=0
+                for i in "${INSTALLED_INSTANCES[@]}"; do
+                    [ "$sel" == "$i" ] && { valid=1; break; }
+                done
+                if [ $valid -eq 0 ]; then error "无效选择"; read -p "按回车继续..."; continue; fi
+
+                load_instance "$sel"
+                echo -e ""
+                echo -e "${RED}警告：将彻底卸载实例 $sel 及其运行目录！${NC}"
+                echo -e "  安装目录: $ST_DIR"
+                read -p "输入 'yes' 确认删除: " c
+                if [ "$c" != "yes" ]; then
+                    load_instance "$saved_instance"
+                    read -p "按回车继续..."; continue
+                fi
+
+                cd /root 2>/dev/null || cd /
+
+                # 停止并移除服务
+                systemctl stop "$SERVICE_NAME" 2>/dev/null
+                systemctl disable "$SERVICE_NAME" 2>/dev/null
+                rm -f "$SERVICE_FILE"
+                systemctl daemon-reload
+
+                # 移除安装目录
+                rm -rf "$ST_DIR"
+
+                # 移除 Caddy 配置
+                if [ -f "$CADDY_DOMAIN_FILE" ]; then
+                    local domain
+                    domain=$(cat "$CADDY_DOMAIN_FILE")
+                    if [ -n "$domain" ] && [ -f "/etc/caddy/Caddyfile" ]; then
+                        local tmpfile
+                        tmpfile=$(mktemp)
+                        caddy_strip_block /etc/caddy/Caddyfile "$domain" > "$tmpfile"
+                        if command -v caddy &> /dev/null && caddy validate --config "$tmpfile" --adapter caddyfile > /dev/null 2>&1; then
+                            mv "$tmpfile" /etc/caddy/Caddyfile && chmod 644 /etc/caddy/Caddyfile
+                            systemctl reload caddy 2>/dev/null
+                        else
+                            rm -f "$tmpfile"
+                            warn "Caddy 配置未能自动清理，请手动检查 /etc/caddy/Caddyfile"
+                        fi
+                    fi
+                    rm -f "$CADDY_DOMAIN_FILE"
+                fi
+
+                # 移除定时任务（重启 + 云备份）
+                local restart_cron="systemctl restart $SERVICE_NAME"
+                if crontab -l >/dev/null 2>&1; then
+                    crontab -l 2>/dev/null | grep -vF "$restart_cron" | crontab - 2>/dev/null
+                fi
+                clean_cloud_cron "$sel"
+
+                # 移除本实例的 rclone remote
+                if command -v rclone &> /dev/null; then
+                    local r
+                    for r in "st${sel}-gdrive" "st${sel}-onedrive"; do
+                        if rclone listremotes 2>/dev/null | grep -qx "${r}:"; then
+                            rclone config delete "$r" 2>/dev/null
+                            info "已删除云盘配置: $r"
+                        fi
+                    done
+                fi
+
+                # 移除标记文件
+                rm -f "$LAST_BACKUP_FILE" "$CLOUD_PATH_FILE" "$ACTIVE_REMOTE_FILE"
+
+                # 询问是否删除本地备份目录
+                if [ -d "$BACKUP_DIR" ]; then
+                    read -p "是否同时删除本地备份包目录 ($BACKUP_DIR)? (y/n): " del_bak
+                    [ "$del_bak" == "y" ] && rm -rf "$BACKUP_DIR"
+                fi
+
+                success "实例 $sel 已删除"
+
+                detect_instances
+                if [ ${#INSTALLED_INSTANCES[@]} -eq 0 ]; then
+                    info "本机所有 stx 实例均已卸载完毕，即将退出脚本。"
+                    exit 0
+                elif [ "$sel" == "$saved_instance" ]; then
+                    load_instance "${INSTALLED_INSTANCES[0]}"
+                    info "已自动切换到管理实例 $CURRENT_INSTANCE"
+                else
+                    load_instance "$saved_instance"
+                fi
+                ;;
+            0) return ;;
+        esac
+        read -p "按回车继续..."
+    done
+}
+
+# =================================================================
+# 实例选择器（多实例时启动显示）
+# =================================================================
+instance_selector() {
+    clear
+    echo -e "=============================================================="
+    echo -e "   SillyTavern 多实例管理器 - 选择实例"
+    echo -e "=============================================================="
+    local i port
+    for i in "${INSTALLED_INSTANCES[@]}"; do
+        load_instance "$i"
+        port=$(get_st_port)
+        if check_status; then
+            echo -e "  [$i] 实例 $i — ${GREEN}● 运行中${NC} (端口 $port)"
+        else
+            echo -e "  [$i] 实例 $i — ${RED}● 已停止${NC} (端口 $port)"
+        fi
+    done
+    echo -e "--------------------------------------------------------------"
+    echo -e "  [n] 创建新实例"
+    echo -e "  [0] 退出"
+    echo -e "=============================================================="
+    echo ""
+    read -p " 请选择实例编号: " sel
+
+    if [ "$sel" == "0" ]; then exit 0; fi
+    if [ "$sel" == "n" ] || [ "$sel" == "N" ]; then
+        local next
+        next=$(get_next_slot)
+        if [ -z "$next" ]; then
+            error "已达最大实例数"; exit 1
+        fi
+        load_instance "$next"
+        if ! install_st; then
+            exit 1
+        fi
+        return
+    fi
+
+    local valid=0
+    for i in "${INSTALLED_INSTANCES[@]}"; do
+        [ "$sel" == "$i" ] && { valid=1; break; }
+    done
+    if [ $valid -eq 1 ]; then
+        load_instance "$sel"
+    else
+        error "无效选择"; exit 1
+    fi
+}
+
+# =================================================================
+# 入口逻辑
+# =================================================================
+setup_command
+
+# 命令行静默云备份模式（cron 调用: stx --cloud-backup N）
+if [ "$1" == "--cloud-backup" ]; then
+    cb_inst="${2:-1}"
+    if ! [[ "$cb_inst" =~ ^[0-9]+$ ]] || [ "$cb_inst" -lt 1 ] || [ "$cb_inst" -gt "$MAX_INSTANCES" ]; then
+        exit 1
+    fi
+    load_instance "$cb_inst"
+    run_cloud_backup_job 1
+    exit $?
+fi
+
+# 交互模式：先检测是否有待迁移的旧版实例1
+check_legacy_instance1
+
+# 命令行直接指定实例号: stx N
+if [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le "$MAX_INSTANCES" ]; then
+    load_instance "$1"
+    if [ ! -f "$CONFIG_FILE" ]; then
+        echo -e "${YELLOW}实例 $1 未安装，是否现在安装？${NC}"
+        read -p "(y/n): " c
+        if [ "$c" == "y" ]; then
+            install_st || exit 1
+        else
+            exit 0
+        fi
+    fi
+else
+    detect_instances
+    if [ ${#INSTALLED_INSTANCES[@]} -eq 0 ]; then
+        clear
+        echo -e "${YELLOW}检测到未安装任何实例，即将开始安装...${NC}"
+        sleep 2
+        load_instance 1
+        install_st || exit 1
+    elif [ ${#INSTALLED_INSTANCES[@]} -eq 1 ]; then
+        load_instance "${INSTALLED_INSTANCES[0]}"
+    else
+        instance_selector
+    fi
+fi
+
+# =================================================================
+# 主界面
+# =================================================================
+while true; do
+    cd /root 2>/dev/null || cd /
+
+    if check_status; then
+        PID=$(get_pid)
+        STATUS_TEXT="${GREEN}● 运行中${NC} (PID: $PID)"
+    else
+        STATUS_TEXT="${RED}● 已停止${NC}"
+    fi
+
+    st_port=$(get_st_port)
+
+    clear
+    echo -e "=============================================================="
+    echo -e "   SillyTavern 管理脚本 (stx) - v3.7 多实例版"
+    echo -e "   ${CYAN}[实例 $CURRENT_INSTANCE | 端口 $st_port | $ST_DIR]${NC}"
+    echo -e "=============================================================="
+    echo -e "当前状态: $STATUS_TEXT"
+    echo -e "--------------------------------------------------------------"
+    echo -e "  1. 启动酒馆"
+    echo -e "  2. 停止酒馆"
+    echo -e "  3. 重启服务"
+    echo -e "  4. 升级更新"
+    echo -e "--------------------------------------------------------------"
+    echo -e "  5. 修改端口"
+    echo -e "  6. 修改账号"
+    echo -e "  7. 重装当前实例"
+    echo -e "  8. 查看实时日志"
+    echo -e "--------------------------------------------------------------"
+    echo -e "  9. 数据备份与恢复"
+    echo -e " 10. 定时重启配置"
+    echo -e " 11. 版本回退/切换分支"
+    echo -e " 12. 域名反代配置"
+    echo -e " 13. 多实例管理"
+    echo -e "  0. 退出脚本"
+    echo -e "=============================================================="
+    echo ""
+    read -p " 请输入选项 [0-13]: " choice
+
+    case $choice in
+        1)
+            if ! check_status; then systemctl start "$SERVICE_NAME"; sleep 2; check_status && success "启动成功" || error "启动失败"; else warn "已在运行"; fi
+            read -p "按回车继续..." ;;
+        2) systemctl stop "$SERVICE_NAME"; success "已停止"; read -p "按回车继续..." ;;
+        3) systemctl restart "$SERVICE_NAME"; sleep 1; check_status && success "已重启" || error "重启后服务未正常运行，请查看日志"; read -p "按回车继续..." ;;
+        4)
+            create_backup_auto
+            systemctl stop "$SERVICE_NAME"
+            echo -e "${BLUE}>>> 正在检查环境更新...${NC}"
+            if ! ensure_node_24; then
+                warn "Node.js 更新未成功，继续使用现有环境尝试更新代码"
+            fi
+            # 同步刷新 service 文件（确保 NODE_ENV=production 与最新 Node v24 路径生效）
+            install_service_file
+
+            echo -e "${BLUE}>>> 更新酒馆代码...${NC}"
+            upgrade_failed=0
+            if [ ! -d "$ST_DIR/.git" ]; then
+                error "未找到 Git 仓库：$ST_DIR"
+                upgrade_failed=1
+            else
+                cur_branch=$(git -C "$ST_DIR" symbolic-ref --short -q HEAD 2>/dev/null)
+                if [ -z "$cur_branch" ]; then
+                    warn "当前处于历史回退的固定版本 ($(get_current_version_label))，无法直接 git pull"
+                    echo -e "请选择要升级到的目标分支: 1) release(稳定版, 默认)  2) staging(测试版)  0) 取消升级"
+                    read -p "选择: " up_br_sel
+                    if [ "$up_br_sel" == "0" ]; then
+                        upgrade_failed=1
+                    else
+                        target_br="release"
+                        [ "$up_br_sel" == "2" ] && target_br="staging"
+                        if ! (
+                            cd "$ST_DIR" && \
+                            git fetch --all --prune --quiet && \
+                            git reset --hard --quiet && \
+                            git clean -fd --quiet && \
+                            git checkout -f "$target_br" && \
+                            git reset --hard "origin/$target_br"
+                        ); then
+                            error "切换到 $target_br 最新代码失败"
+                            upgrade_failed=1
+                        fi
+                    fi
+                else
+                    # 自动复位 npm install 可能弄脏的 package-lock.json，避免无意义的 pull 冲突
+                    git -C "$ST_DIR" checkout -- package-lock.json 2>/dev/null
+                    if ! ( cd "$ST_DIR" && git pull ); then
+                        warn "git pull 遇到本地代码冲突或网络异常"
+                        read -p "是否重置本地代码改动并强制同步官方最新 $cur_branch（不影响 data 存档与 config.yaml）? (y/n): " force_sync
+                        if [ "$force_sync" == "y" ]; then
+                            if ! ( cd "$ST_DIR" && git fetch --all --prune && git reset --hard "origin/$cur_branch" ); then
+                                error "强制同步失败，请检查服务器网络"
+                                upgrade_failed=1
+                            fi
+                        else
+                            upgrade_failed=1
+                        fi
+                    fi
+                fi
+            fi
+
+            if [ $upgrade_failed -eq 0 ]; then
+                npm_bin=$(resolve_npm_bin)
+                if ! ( cd "$ST_DIR" && "$npm_bin" install --no-audit --no-fund --omit=dev ); then
+                    error "npm install 失败"
+                    upgrade_failed=1
+                fi
+            fi
+
+            systemctl start "$SERVICE_NAME"
+            sleep 2
+            if [ $upgrade_failed -eq 0 ]; then
+                check_status && success "更新完成" || error "代码更新成功但服务启动失败，请查看日志（菜单 8）"
+            else
+                check_status && warn "更新未完成，已恢复原服务运行" || error "更新未完成且服务启动失败，请查看日志（菜单 8）"
+            fi
+            read -p "按回车继续..."
+            ;;
+        5)
+            read -p "新端口 (直接回车取消): " p
+            if [ -z "$p" ]; then
+                info "已取消"
+            elif ! [[ "$p" =~ ^[0-9]+$ ]] || [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
+                error "无效端口号 (1-65535)"
+            elif conflict_reason=$(check_port_conflict "$p"); then
+                error "端口 $p 不可用（${conflict_reason}），请换一个"
+            else
+                old_port=$(get_st_port)
+                update_config_port "$p"
+                systemctl restart "$SERVICE_NAME"
+                if command -v caddy &> /dev/null && [ -f /etc/caddy/Caddyfile ]; then
+                    st_domain=""
+                    if [ -f "$CADDY_DOMAIN_FILE" ]; then
+                        st_domain=$(cat "$CADDY_DOMAIN_FILE")
+                    else
+                        st_domain=$(caddy_find_domain_by_port /etc/caddy/Caddyfile "$old_port")
+                        [ -n "$st_domain" ] && echo "$st_domain" > "$CADDY_DOMAIN_FILE"
+                    fi
+                    if [ -n "$st_domain" ] && grep -qF "$st_domain" /etc/caddy/Caddyfile 2>/dev/null; then
+                        tmpfile=$(mktemp)
+                        caddy_replace_port_in_block /etc/caddy/Caddyfile "$st_domain" "$p" > "$tmpfile"
+                        if caddy validate --config "$tmpfile" --adapter caddyfile > /dev/null 2>&1; then
+                            mv "$tmpfile" /etc/caddy/Caddyfile && chmod 644 /etc/caddy/Caddyfile
+                            systemctl reload caddy 2>/dev/null
+                            info "Caddy 反代已同步: $st_domain -> localhost:$p"
+                        else
+                            rm -f "$tmpfile"
+                            warn "Caddyfile 修改后验证失败，已保留原配置，请手动检查"
+                        fi
+                    fi
+                fi
+                success "端口已修改为 $p"
+            fi
+            read -p "按回车继续..." ;;
+        6)
+            read -p "新用户 (直接回车取消): " u
+            if [ -z "$u" ]; then
+                info "已取消"
+            else
+                p=""
+                while [ -z "$p" ]; do
+                    read -s -p "新密码: " p
+                    echo
+                    [ -z "$p" ] && warn "密码不能为空"
+                done
+                update_config_auth "$u" "$p"
+                systemctl restart "$SERVICE_NAME"
+                success "账号密码已修改（已确保开启 Basic Auth 认证）"
+            fi
+            read -p "按回车继续..." ;;
+        7)
+            echo -e "${YELLOW}提示：若只是想在 release / staging 之间切换分支且保留配置，请选主菜单 [11]。${NC}"
+            read -p "确认重装实例 $CURRENT_INSTANCE? (y/n): " c
+            if [ "$c" == "y" ]; then install_st; fi ;;
+        8) view_logs ;;
+        9) data_menu ;;
+        10) cron_menu ;;
+        11) version_menu ;;
+        12) caddy_menu ;;
+        13) instance_menu ;;
+        0) exit 0 ;;
+        *) ;;
+    esac
+done
