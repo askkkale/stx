@@ -159,10 +159,10 @@ migrate_legacy_instance1() {
             if echo "$cur_remotes" | grep -qx "st-${rtype}:" && ! echo "$cur_remotes" | grep -qx "st1-${rtype}:"; then
                 if ! rclone config rename "st-${rtype}" "st1-${rtype}" </dev/null >/dev/null 2>&1; then
                     if [ -f "$rconf" ]; then
-                        RTYPE="$rtype" perl -pi -e 's/^\s*\[st-\Q$ENV{RTYPE}\E\]\s*$/[st1-$ENV{RTYPE}]/' "$rconf"
+                        RTYPE="$rtype" perl -pi -e 's/^\h*\[st-\Q$ENV{RTYPE}\E\]\h*$/[st1-$ENV{RTYPE}]/' "$rconf"
                     fi
                 elif [ -f "$rconf" ] && grep -qE "^\s*\[st-${rtype}\]\s*$" "$rconf" 2>/dev/null; then
-                    RTYPE="$rtype" perl -pi -e 's/^\s*\[st-\Q$ENV{RTYPE}\E\]\s*$/[st1-$ENV{RTYPE}]/' "$rconf"
+                    RTYPE="$rtype" perl -pi -e 's/^\h*\[st-\Q$ENV{RTYPE}\E\]\h*$/[st1-$ENV{RTYPE}]/' "$rconf"
                 fi
             fi
         done
@@ -367,7 +367,7 @@ ensure_node_24() {
 update_config_port() {
     local port="$1"
     [ -f "$CONFIG_FILE" ] || return 1
-    PORT_VAL="$port" perl -pi -e 's/^port:\s*.*/port: $ENV{PORT_VAL}/' "$CONFIG_FILE"
+    PORT_VAL="$port" perl -pi -e 's/^port:\h*.*/port: $ENV{PORT_VAL}/' "$CONFIG_FILE"
 }
 
 init_config_defaults() {
@@ -397,8 +397,8 @@ update_config_auth() {
         if (/^basicAuthUser:\s*(#.*)?$/) { $in_auth = 1; }
         elsif (/^\S/) { $in_auth = 0; }
         elsif ($in_auth) {
-            s/^(\s*username:\s*).*/${1}"$u"/;
-            s/^(\s*password:\s*).*/${1}"$p"/;
+            s/^(\h*username:\h*).*/${1}"$u"/;
+            s/^(\h*password:\h*).*/${1}"$p"/;
         }
     ' "$CONFIG_FILE"
 }
