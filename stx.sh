@@ -537,6 +537,27 @@ cron_line_to_bj_hour() {
     fi
 }
 
+cron_line_to_minute() {
+    local cline="$1"
+    local f1
+    f1=$(echo "$cline" | awk '{print $1}')
+    if [[ "$f1" == @* ]]; then
+        echo "0"
+    elif [[ "$f1" =~ ^[0-9]+$ ]] && [ "$((10#$f1))" -le 59 ]; then
+        echo "$((10#$f1))"
+    else
+        echo "0"
+    fi
+}
+
+cron_line_to_bj_time() {
+    local cline="$1"
+    local h m
+    h=$(cron_line_to_bj_hour "$cline")
+    m=$(cron_line_to_minute "$cline")
+    printf '%d:%02d' "$h" "$m"
+}
+
 check_status() {
     systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null
 }
@@ -675,6 +696,7 @@ clean_cloud_cron() {
     local n="$1"
     local existing
     existing=$(crontab -l 2>/dev/null) || return 0
+    [ -z "$existing" ] && return 0
     printf '%s\n' "$existing" | awk -v n="$n" '
         $0 !~ /^[[:space:]]*#/ && $0 ~ ("--cloud-backup[ \t]+" n "[ \t]*$") { next }
         { print }
@@ -692,6 +714,7 @@ clean_local_cron() {
     local n="$1"
     local existing
     existing=$(crontab -l 2>/dev/null) || return 0
+    [ -z "$existing" ] && return 0
     printf '%s\n' "$existing" | awk -v n="$n" '
         $0 !~ /^[[:space:]]*#/ && $0 ~ ("--local-backup[ \t]+" n "[ \t]*$") { next }
         { print }
@@ -1446,19 +1469,22 @@ pack_user_data() {
         return 1
     fi
 
+    local tmp_out="${out_file}.tmp.$$"
+    rm -f "$tmp_out"
+
     local tar_err rc
     tar_err=$(tar -C "$ST_DIR/data" \
         --warning=no-file-changed \
         --ignore-failed-read \
-        -zcf "$out_file" "${items[@]}" 2>&1)
+        -zcf "$tmp_out" "${items[@]}" 2>&1)
     rc=$?
 
     # GNU tar: 0 = 无警告, 1 = 打包期间有聊天文件被实时写入/轮转（归档本身可用）, >=2 = 磁盘满等致命错误
-    if [ $rc -le 1 ] && [ -s "$out_file" ] && gzip -t "$out_file" >/dev/null 2>&1; then
+    if [ $rc -le 1 ] && [ -s "$tmp_out" ] && gzip -t "$tmp_out" >/dev/null 2>&1 && mv -f "$tmp_out" "$out_file"; then
         [ $rc -eq 1 ] && PACK_WARN=1
         return 0
     else
-        rm -f "$out_file"
+        rm -f "$tmp_out"
         PACK_LAST_ERR="tar exit=$rc${tar_err:+ ($(echo "$tar_err" | tr '\n' ' ' | head -c 180))}"
         return 1
     fi
@@ -1682,6 +1708,7 @@ log_local_backup() {
 
 # 将实例原有的本地 _CLOUD.tar.gz 归档平滑纳管为 _LOCAL.tar.gz，以便随自定义保留天数自然滚动清理
 adopt_local_cloud_backups() {
+    local quiet="${1:-0}"
     [ -d "$BACKUP_DIR" ] || return 0
     local adopted=0 cf base target_lf
     for cf in "$BACKUP_DIR"/ST"${CURRENT_INSTANCE}"_Backup_*_CLOUD.tar.gz; do
@@ -1699,7 +1726,32 @@ adopt_local_cloud_backups() {
     done
     if [ "$adopted" -gt 0 ]; then
         cleanup_old_backups "LOCAL"
-        info "已将本实例原有的 ${adopted} 份本地 _CLOUD 包纳管为本地定时包（${LOCAL_CLEAN_SUMMARY}）"
+        [ "$quiet" -eq 0 ] && info "已将本实例原有的 ${adopted} 份本地 _CLOUD 包纳管为本地定时包（${LOCAL_CLEAN_SUMMARY}）"
+    fi
+    return 0
+}
+
+# 反向切回定时云备份时，将原有的 _LOCAL.tar.gz 归档对称纳管为本地 _CLOUD.tar.gz（随近 7 日窗口自然老化，不留陈旧孤儿包）
+adopt_local_to_cloud_backups() {
+    local quiet="${1:-0}"
+    [ -d "$BACKUP_DIR" ] || return 0
+    local adopted=0 lf base target_cf
+    for lf in "$BACKUP_DIR"/ST"${CURRENT_INSTANCE}"_Backup_*_LOCAL.tar.gz; do
+        [ -f "$lf" ] || continue
+        base=$(basename "$lf")
+        if [[ "$base" =~ ^(ST${CURRENT_INSTANCE}_Backup_[0-9]{8}_[0-9]{4})_LOCAL\.tar\.gz$ ]]; then
+            target_cf="$BACKUP_DIR/${BASH_REMATCH[1]}_CLOUD.tar.gz"
+            if [ -f "$target_cf" ]; then
+                rm -f "$lf"
+            else
+                mv -f "$lf" "$target_cf"
+            fi
+            ((++adopted))
+        fi
+    done
+    if [ "$adopted" -gt 0 ]; then
+        cleanup_old_backups "CLOUD"
+        [ "$quiet" -eq 0 ] && info "已将本实例原有的 ${adopted} 份本地 _LOCAL 包对称纳管进云备本地 7 天滚动窗口"
     fi
     return 0
 }
@@ -1730,6 +1782,9 @@ run_local_backup_job() {
     pkg_size=$(du -h "$full_pkg" 2>/dev/null | cut -f1)
     [ "$PACK_WARN" -eq 1 ] && note=" (打包期间有在线聊天写入，已容错校验通过)"
 
+    if [ -z "$(get_cloud_cron_line "$CURRENT_INSTANCE")" ]; then
+        adopt_local_cloud_backups 1
+    fi
     cleanup_old_backups "LOCAL"
     cleanup_old_backups "AUTO"
     log_local_backup "[OK] 本地备份完成: $lb_bname ($pkg_size)${note} | ${LOCAL_CLEAN_SUMMARY}"
@@ -1755,17 +1810,17 @@ local_backup_menu() {
         echo -e "保留规则: ${CYAN}保留最近 ${keep_days} 天本地定时存档${NC} (同日多次仅留最新 1 份；手动包与下载包永不删除)"
 
         if [ -n "$local_cron_line" ]; then
-            local lt_bj
-            lt_bj=$(cron_line_to_bj_hour "$local_cron_line")
-            echo -e "本地定时: ${GREEN}● 已启用 — 每天 ${lt_bj}:00 (北京时间) 自动打包${NC}"
+            local lt_bj_disp
+            lt_bj_disp=$(cron_line_to_bj_time "$local_cron_line")
+            echo -e "本地定时: ${GREEN}● 已启用 — 每天 ${lt_bj_disp} (北京时间) 自动打包${NC}"
         else
             echo -e "本地定时: ${RED}✗ 未启用${NC}"
         fi
 
         if [ -n "$cloud_cron_line" ]; then
             local ct_bj_hdr
-            ct_bj_hdr=$(cron_line_to_bj_hour "$cloud_cron_line")
-            echo -e "云端定时: ${YELLOW}● 当前仍开启着定时云备份 (每天 ${ct_bj_hdr}:00 北京时间)${NC}"
+            ct_bj_hdr=$(cron_line_to_bj_time "$cloud_cron_line")
+            echo -e "云端定时: ${YELLOW}● 当前仍开启着定时云备份 (每天 ${ct_bj_hdr} 北京时间)${NC}"
             echo -e "${YELLOW}  提示: 若云盘授权已过期暂不重授，可选 [4] 或 [7] 一键转为纯本地定时备份${NC}"
         fi
 
@@ -1866,10 +1921,12 @@ local_backup_menu() {
                         info "如需直接开启纯本地定时备份，请选择选项 [1]"
                     fi
                 else
-                    local cc_bj_h target_h_local ask_days=""
+                    local cc_bj_h cc_min cc_bj_disp target_h_local ask_days=""
                     cc_bj_h=$(cron_line_to_bj_hour "$cur_cc")
+                    cc_min=$(cron_line_to_minute "$cur_cc")
+                    cc_bj_disp=$(printf '%d:%02d' "$cc_bj_h" "$cc_min")
                     echo -e "将把实例 ${CURRENT_INSTANCE} 从「定时云备份」切换为「纯本地定时备份」："
-                    echo -e "  • 自动备份时间: 沿用 ${GREEN}每天 ${cc_bj_h}:00 (北京时间)${NC}"
+                    echo -e "  • 自动备份时间: 沿用 ${GREEN}每天 ${cc_bj_disp} (北京时间)${NC}"
                     echo -e "  • 原云盘配置项: ${CYAN}保留不删${NC}（仅关闭每日云上传定时任务，不再产生过期报错）"
                     read -p "设置本地保留天数 [1-${MAX_LOCAL_KEEP_DAYS}, 直接回车保持 ${keep_days} 天]: " ask_days
                     local days_valid=1
@@ -1886,9 +1943,9 @@ local_backup_menu() {
                         target_h_local=$(bj_to_local_hour "$cc_bj_h")
                         clean_cloud_cron "$CURRENT_INSTANCE"
                         clean_local_cron "$CURRENT_INSTANCE"
-                        (crontab -l 2>/dev/null; echo "0 $target_h_local * * * $ST_BIN --local-backup $CURRENT_INSTANCE") | crontab -
-                        adopt_local_cloud_backups
-                        success "已切换为纯本地定时备份：每天 ${cc_bj_h}:00 (北京时间)，保留最近 ${keep_days} 天"
+                        (crontab -l 2>/dev/null; echo "$cc_min $target_h_local * * * $ST_BIN --local-backup $CURRENT_INSTANCE") | crontab -
+                        adopt_local_cloud_backups 0
+                        success "已切换为纯本地定时备份：每天 ${cc_bj_disp} (北京时间)，保留最近 ${keep_days} 天"
                     fi
                 fi
                 ;;
@@ -1909,7 +1966,8 @@ local_backup_menu() {
                 local saved_inst="$CURRENT_INSTANCE"
                 local -a cc_insts=()
                 local -A cc_bj_map=()
-                local idx_i cline cb_h inote iremote
+                local -A cc_min_map=()
+                local idx_i cline cb_h cb_m cb_disp inote iremote
                 echo -e "--------------------------------------------------------------"
                 echo -e "当前开启了「定时云备份」的实例列表:"
                 for idx_i in $(seq 1 "$MAX_INSTANCES"); do
@@ -1917,30 +1975,37 @@ local_backup_menu() {
                     [ -z "$cline" ] && continue
                     load_instance "$idx_i"
                     cb_h=$(cron_line_to_bj_hour "$cline")
+                    cb_m=$(cron_line_to_minute "$cline")
+                    cb_disp=$(printf '%d:%02d' "$cb_h" "$cb_m")
                     cc_insts+=("$idx_i")
                     cc_bj_map["$idx_i"]="$cb_h"
+                    cc_min_map["$idx_i"]="$cb_m"
                     inote=$(get_instance_note)
                     iremote=$(get_rclone_remote)
-                    echo -e "  [${idx_i}] 实例 ${idx_i}${inote:+ (${inote})} — 每天 ${cb_h}:00 (北京时间) | 云盘: ${iremote:-未配置}"
+                    echo -e "  [${idx_i}] 实例 ${idx_i}${inote:+ (${inote})} — 每天 ${cb_disp} (北京时间) | 云盘: ${iremote:-未配置}"
                 done
                 load_instance "$saved_inst"
                 echo -e "--------------------------------------------------------------"
                 if [ ${#cc_insts[@]} -eq 0 ]; then
                     warn "本机当前没有任何实例开启定时云备份"
                 else
-                    local batch_sel=""
-                    read -p "输入要转为纯本地备份的实例号 (空格或逗号分隔，如 1 3 4；输入 all 全部转换；回车取消): " batch_sel
-                    if [ -z "$batch_sel" ]; then
+                    local batch_sel="" batch_trimmed=""
+                    read -r -p "输入要转为纯本地备份的实例号 (空格或逗号分隔，如 1 3 4；输入 all 全部转换；回车取消): " batch_sel
+                    batch_trimmed="${batch_sel//,/ }"
+                    batch_trimmed="${batch_trimmed#"${batch_trimmed%%[![:space:]]*}"}"
+                    batch_trimmed="${batch_trimmed%"${batch_trimmed##*[![:space:]]}"}"
+                    if [ -z "$batch_trimmed" ]; then
                         info "已取消"
                     else
                         local -a target_ids=()
                         local -A picked=()
                         local parse_ok=1 tok norm_id allowed_hit k
-                        if [ "${batch_sel,,}" == "all" ]; then
+                        if [ "${batch_trimmed,,}" == "all" ]; then
                             target_ids=("${cc_insts[@]}")
                         else
-                            batch_sel="${batch_sel//,/ }"
-                            for tok in $batch_sel; do
+                            local -a raw_toks=()
+                            read -r -a raw_toks <<< "$batch_trimmed"
+                            for tok in "${raw_toks[@]}"; do
                                 if ! [[ "$tok" =~ ^[0-9]+$ ]]; then
                                     error "无效实例编号: $tok"
                                     parse_ok=0; break
@@ -1972,17 +2037,19 @@ local_backup_menu() {
                                 fi
                             fi
                             if [ $days_ok -eq 1 ]; then
-                                local tid th_bj th_loc
+                                local tid th_bj th_min th_loc th_disp
                                 for tid in "${target_ids[@]}"; do
                                     load_instance "$tid"
                                     [ -n "$batch_days" ] && echo "$batch_days" > "$LOCAL_RETENTION_FILE"
                                     th_bj="${cc_bj_map[$tid]}"
+                                    th_min="${cc_min_map[$tid]:-0}"
                                     th_loc=$(bj_to_local_hour "$th_bj")
+                                    th_disp=$(printf '%d:%02d' "$th_bj" "$th_min")
                                     clean_cloud_cron "$tid"
                                     clean_local_cron "$tid"
-                                    (crontab -l 2>/dev/null; echo "0 $th_loc * * * $ST_BIN --local-backup $tid") | crontab -
-                                    adopt_local_cloud_backups
-                                    success "实例 ${tid} 已转为纯本地定时备份（每天 ${th_bj}:00 北京时间，保留 $(get_local_keep_days) 天）"
+                                    (crontab -l 2>/dev/null; echo "$th_min $th_loc * * * $ST_BIN --local-backup $tid") | crontab -
+                                    adopt_local_cloud_backups 0
+                                    success "实例 ${tid} 已转为纯本地定时备份（每天 ${th_disp} 北京时间，保留 $(get_local_keep_days) 天）"
                                 done
                                 load_instance "$saved_inst"
                             fi
@@ -2180,6 +2247,9 @@ run_cloud_backup_job() {
         ret=1
     fi
 
+    if [ -z "$(get_local_cron_line "$CURRENT_INSTANCE")" ]; then
+        adopt_local_to_cloud_backups 1
+    fi
     cleanup_old_backups "CLOUD"
     cleanup_old_backups "AUTO"
     return $ret
@@ -2313,19 +2383,22 @@ cloud_menu() {
         echo -e "云端目录: ${CYAN}$CLOUD_PATH${NC}"
         echo -e "留档规则: ${CYAN}近 7 天完整日常存档 + 每月 7 / 17 / 27 号永久留档(无上限)${NC}"
 
-        local cron_line
+        local cron_line local_only_line
         cron_line=$(get_cloud_cron_line "$CURRENT_INSTANCE")
+        local_only_line=$(get_local_cron_line "$CURRENT_INSTANCE")
         if [ -n "$cron_line" ]; then
-            local ct_local ct_bj
-            ct_local=$(echo "$cron_line" | awk '{print $2}')
-            ct_bj=$(local_to_bj_hour "$ct_local")
-            echo -e "定时上传: ${GREEN}每天 ${ct_bj}:00 (北京时间) 自动备份上传${NC}"
+            local ct_bj_disp
+            ct_bj_disp=$(cron_line_to_bj_time "$cron_line")
+            echo -e "定时上传: ${GREEN}每天 ${ct_bj_disp} (北京时间) 自动备份上传${NC}"
             if [ -z "$active_remote" ]; then
                 echo -e "${RED}⚠ 定时上传任务存在但本实例尚未配置云盘，备份不会上传${NC}"
                 echo -e "${RED}  请进入 [2. 配置云盘] 完成配置，或 [6. 定时自动上传] 关闭任务${NC}"
             fi
         else
             echo -e "定时上传: ${RED}未启用${NC}"
+            if [ -n "$local_only_line" ]; then
+                echo -e "本地定时: ${CYAN}● 当前已启用纯本地定时备份 (每天 $(cron_line_to_bj_time "$local_only_line") 北京时间，保留 $(get_local_keep_days) 天)${NC}"
+            fi
         fi
 
         if [ -f "$CLOUD_LOG_FILE" ]; then
@@ -2589,10 +2662,9 @@ cloud_menu() {
                 echo -e "并永久保留所有历史月份 ${CYAN}07 号、17 号、27 号${NC} 的定点存档（无上限）。"
                 echo -e "--------------------------------------------------------------"
                 if [ -n "$cron_line" ]; then
-                    local ct_local ct_bj
-                    ct_local=$(echo "$cron_line" | awk '{print $2}')
-                    ct_bj=$(local_to_bj_hour "$ct_local")
-                    echo -e "当前状态: ${GREEN}每天 ${ct_bj}:00 (北京时间) 自动上传${NC}"
+                    local ct_bj_disp
+                    ct_bj_disp=$(cron_line_to_bj_time "$cron_line")
+                    echo -e "当前状态: ${GREEN}每天 ${ct_bj_disp} (北京时间) 自动上传${NC}"
                     echo -e "  1. 修改时间  2. 关闭自动上传  0. 取消"
                     read -p "选择: " copt
                     case $copt in
@@ -2606,10 +2678,21 @@ cloud_menu() {
                                success "已设置: 每天 ${h}:00 (北京时间) 自动备份上传"
                                if [ -n "$(get_local_cron_line "$CURRENT_INSTANCE")" ]; then
                                    local close_lb=""
-                                   read -p "检测到本实例开启了「纯本地定时备份」，定时云备份已含每日自动本地打包，是否关闭重复的纯本地定时任务? [Y/n] (默认 Y): " close_lb
+                                   read -p "检测到本实例开启了「纯本地定时备份」，定时云备份已含每日自动本地打包，是否关闭重复的纯本地定时任务并纳管已有本地包? [Y/n] (默认 Y): " close_lb
                                    if [[ ! "$close_lb" =~ ^[nN]$ ]]; then
                                        clean_local_cron "$CURRENT_INSTANCE"
+                                       adopt_local_to_cloud_backups 0
                                        info "已同步关闭纯本地定时备份任务"
+                                   fi
+                               elif [ -d "$BACKUP_DIR" ]; then
+                                   local leftover_l=0
+                                   leftover_l=$(find "$BACKUP_DIR" -maxdepth 1 -type f -name "ST${CURRENT_INSTANCE}_Backup_*_LOCAL.tar.gz" 2>/dev/null | wc -l)
+                                   if [ "$leftover_l" -gt 0 ]; then
+                                       local adopt_lb=""
+                                       read -p "检测到本地遗留 ${leftover_l} 份旧的 _LOCAL 定时包，是否对称纳管进云备本地 7 天滚动窗口? [Y/n] (默认 Y): " adopt_lb
+                                       if [[ ! "$adopt_lb" =~ ^[nN]$ ]]; then
+                                           adopt_local_to_cloud_backups 0
+                                       fi
                                    fi
                                fi
                            else error "无效输入"; fi ;;
@@ -2629,10 +2712,21 @@ cloud_menu() {
                             success "已设置: 每天 ${h}:00 (北京时间) 自动备份上传"
                             if [ -n "$(get_local_cron_line "$CURRENT_INSTANCE")" ]; then
                                 local close_lb=""
-                                read -p "检测到本实例开启了「纯本地定时备份」，定时云备份已含每日自动本地打包，是否关闭重复的纯本地定时任务? [Y/n] (默认 Y): " close_lb
+                                read -p "检测到本实例开启了「纯本地定时备份」，定时云备份已含每日自动本地打包，是否关闭重复的纯本地定时任务并纳管已有本地包? [Y/n] (默认 Y): " close_lb
                                 if [[ ! "$close_lb" =~ ^[nN]$ ]]; then
                                     clean_local_cron "$CURRENT_INSTANCE"
+                                    adopt_local_to_cloud_backups 0
                                     info "已同步关闭纯本地定时备份任务"
+                                fi
+                            elif [ -d "$BACKUP_DIR" ]; then
+                                local leftover_l=0
+                                leftover_l=$(find "$BACKUP_DIR" -maxdepth 1 -type f -name "ST${CURRENT_INSTANCE}_Backup_*_LOCAL.tar.gz" 2>/dev/null | wc -l)
+                                if [ "$leftover_l" -gt 0 ]; then
+                                    local adopt_lb=""
+                                    read -p "检测到本地遗留 ${leftover_l} 份旧的 _LOCAL 定时包，是否对称纳管进云备本地 7 天滚动窗口? [Y/n] (默认 Y): " adopt_lb
+                                    if [[ ! "$adopt_lb" =~ ^[nN]$ ]]; then
+                                        adopt_local_to_cloud_backups 0
+                                    fi
                                 fi
                             fi
                         else
@@ -2791,15 +2885,15 @@ data_menu() {
         dm_cc=$(get_cloud_cron_line "$CURRENT_INSTANCE")
         if [ -n "$dm_lc" ]; then
             local dm_lh
-            dm_lh=$(cron_line_to_bj_hour "$dm_lc")
-            dm_local_badge="${GREEN}[已开启: 每天 ${dm_lh}:00 | 保留 ${dm_keep} 天]${NC}"
+            dm_lh=$(cron_line_to_bj_time "$dm_lc")
+            dm_local_badge="${GREEN}[已开启: 每天 ${dm_lh} | 保留 ${dm_keep} 天]${NC}"
         else
             dm_local_badge="${YELLOW}[未启用 | 保留 ${dm_keep} 天]${NC}"
         fi
         if [ -n "$dm_cc" ]; then
             local dm_ch
-            dm_ch=$(cron_line_to_bj_hour "$dm_cc")
-            dm_cloud_badge=" ${GREEN}[定时上传: 每天 ${dm_ch}:00]${NC}"
+            dm_ch=$(cron_line_to_bj_time "$dm_cc")
+            dm_cloud_badge=" ${GREEN}[定时上传: 每天 ${dm_ch}]${NC}"
         fi
         echo -e "  0. 返回主菜单"
         echo -e "--------------------------------------------------------------"
@@ -2897,16 +2991,18 @@ calibrate_timezone_shanghai() {
         return 0
     fi
 
-    local old_cron new_cron="" line h rest bj_h converted=0
+    local old_cron new_cron="" line m h rest bj_h converted=0
     old_cron=$(crontab -l 2>/dev/null || true)
     if [ -n "$old_cron" ]; then
         while IFS= read -r line; do
-            if [[ "$line" =~ ^0[[:space:]]+([0-9]+)[[:space:]]+\*[[:space:]]+\*[[:space:]]+\*[[:space:]]+(.*)$ ]]; then
-                h="${BASH_REMATCH[1]}"
-                rest="${BASH_REMATCH[2]}"
-                if [[ "$rest" =~ (systemctl[[:space:]]+restart[[:space:]]+st[0-9]*\.service|--(cloud|local)-backup([[:space:]]+[0-9]+)?)[[:space:]]*$ ]]; then
+            if [[ "$line" =~ ^([0-9]+)[[:space:]]+([0-9]+)[[:space:]]+\*[[:space:]]+\*[[:space:]]+\*[[:space:]]+(.*)$ ]]; then
+                m="${BASH_REMATCH[1]}"
+                h="${BASH_REMATCH[2]}"
+                rest="${BASH_REMATCH[3]}"
+                if [ "$((10#$m))" -le 59 ] && [ "$((10#$h))" -le 23 ] && \
+                   [[ "$rest" =~ (systemctl[[:space:]]+restart[[:space:]]+st[0-9]*\.service|--(cloud|local)-backup([[:space:]]+[0-9]+)?)[[:space:]]*$ ]]; then
                     bj_h=$(local_to_bj_hour "$h")
-                    line="0 $bj_h * * * $rest"
+                    line="$((10#$m)) $bj_h * * * $rest"
                     ((++converted))
                 fi
             fi
@@ -2938,10 +3034,10 @@ cron_menu() {
         echo -e "=============================================================="
         echo -e "当前时间: $(TZ="$BJ_TZ" date "+%Y-%m-%d %H:%M:%S") (北京时间)"
         if crontab -l 2>/dev/null | grep -qF "$cron_cmd"; then
-            local t_local t_bj
-            t_local=$(crontab -l 2>/dev/null | grep -F "$cron_cmd" | head -1 | awk '{print $2}')
-            t_bj=$(local_to_bj_hour "$t_local")
-            echo -e "当前配置: ${GREEN}每天 ${t_bj}:00 (北京时间) 自动重启${NC}"
+            local r_line t_bj_disp
+            r_line=$(crontab -l 2>/dev/null | grep -F "$cron_cmd" | head -1)
+            t_bj_disp=$(cron_line_to_bj_time "$r_line")
+            echo -e "当前配置: ${GREEN}每天 ${t_bj_disp} (北京时间) 自动重启${NC}"
         else
             echo -e "当前配置: ${RED}未启用${NC}"
         fi
