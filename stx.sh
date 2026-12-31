@@ -1026,11 +1026,18 @@ get_st_port() {
 }
 
 sanitize_note() {
-    local s="$1"
-    s=$(printf '%s' "$s" | tr -d '\000-\037\177')
-    s="${s#"${s%%[![:space:]]*}"}"
-    s="${s%"${s##*[![:space:]]}"}"
-    printf '%s' "$s" | awk '{print substr($0, 1, 24)}'
+    RAW_NOTE="$1" perl -e '
+        use strict;
+        use warnings;
+        my $s = defined($ENV{RAW_NOTE}) ? $ENV{RAW_NOTE} : "";
+        $s =~ s/[\x00-\x1f\x7f]+//g;
+        my @chars = $s =~ /([\x20-\x7e]|[\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xec][\x80-\xbf]{2}|\xed[\x80-\x9f][\x80-\xbf]|[\xee-\xef][\x80-\xbf]{2}|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf3][\x80-\xbf]{3}|\xf4[\x80-\x8f][\x80-\xbf]{2})/g;
+        @chars = grep { $_ ne "\xef\xbf\xbd" && $_ ne "\xef\xbb\xbf" } @chars;
+        while (@chars && ($chars[0] eq " " || $chars[0] eq "\xc2\xa0" || $chars[0] eq "\xe3\x80\x80")) { shift @chars; }
+        while (@chars && ($chars[$#chars] eq " " || $chars[$#chars] eq "\xc2\xa0" || $chars[$#chars] eq "\xe3\x80\x80")) { pop @chars; }
+        splice(@chars, 24) if @chars > 24;
+        print join("", @chars);
+    '
 }
 
 get_instance_note() {
