@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # =================================================================
-# SillyTavern 管理脚本 (stx) - v3.11.1 多实例版
+# SillyTavern 管理脚本 (stx) - v3.11.2 多实例版
 # =================================================================
 # 支持在同一台服务器上运行多个独立的 SillyTavern 实例（上限可自选 1~20，默认 5）
 # 用法:
@@ -16,6 +16,11 @@
 # 与单实例版的 st 命令相互独立，可在同一台机器共存
 # 路径布局: 实例 N -> /root/SillyTavern_N (stN.service, /root/stN_backups, 建议端口 8001 起排)
 #           /root/SillyTavern 由单实例 st 版专用，本脚本不使用
+# =================================================================
+# v3.11.2 变更:
+#   - 新增: 云端备份目录支持网盘端同步改名与搬家（云菜单 [8]）——支持 `st/yang` 等多级子目录路径，
+#     修改时若网盘存在原目录可一键在服务端重命名/迁移历史备份并清理旧空目录（智能识别父子重叠路径
+#     与多实例共用目录，避免误动其它实例文件）；若网盘尚无原目录则当场创建新目录
 # =================================================================
 # v3.11.1 变更:
 #   - 优化: 停用封存与解封启动的备份闭环——停用实例并选择暂停每日定时备份时，自动记录原备份模式
@@ -100,7 +105,7 @@
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # --- 常量 ---
-STX_VERSION="v3.11.1"
+STX_VERSION="v3.11.2"
 DEFAULT_MAX_INSTANCES=5
 HARD_MAX_INSTANCES=20
 MAX_INSTANCES=$DEFAULT_MAX_INSTANCES
@@ -195,6 +200,35 @@ load_max_instances
 # 实例管理核心
 # =================================================================
 
+# 规范化云端目录路径（支持 st/yang 多级目录；剥离控制字符与首尾斜杠，转换反斜杠，拒绝 . / .. 路径段）
+normalize_cloud_path() {
+    local raw="$1"
+    raw=$(printf '%s' "$raw" | tr '\t\\' ' /' | tr -d '\000-\037\177')
+    local -a raw_parts=() clean_parts=()
+    local IFS='/' part
+    read -r -a raw_parts <<< "$raw"
+    for part in "${raw_parts[@]}"; do
+        part="${part#"${part%%[![:space:]]*}"}"
+        part="${part%"${part##*[![:space:]]}"}"
+        [ -z "$part" ] && continue
+        if [ "$part" == "." ] || [ "$part" == ".." ]; then
+            return 1
+        fi
+        clean_parts+=("$part")
+    done
+    [ ${#clean_parts[@]} -eq 0 ] && return 1
+    local joined=""
+    for part in "${clean_parts[@]}"; do
+        if [ -z "$joined" ]; then
+            joined="$part"
+        else
+            joined="${joined}/${part}"
+        fi
+    done
+    printf '%s' "$joined"
+    return 0
+}
+
 load_instance() {
     local id="$1"
     CURRENT_INSTANCE="$id"
@@ -214,15 +248,12 @@ load_instance() {
     PAUSED_BACKUP_FILE="/root/.st${id}_paused_backup"
     CLOUD_PATH="SillyTavern_${id}_Backups"
     CONFIG_FILE="$ST_DIR/config.yaml"
-    # 加载用户自定义的云端文件夹名（若存在，自动剥离首尾空白与斜杠）
+    # 加载用户自定义的云端目录路径（若存在，自动规范化多级路径并拦截非法路径段）
     if [ -f "$CLOUD_PATH_FILE" ]; then
-        local custom_path
-        custom_path=$(cat "$CLOUD_PATH_FILE")
-        custom_path="${custom_path#"${custom_path%%[![:space:]]*}"}"
-        custom_path="${custom_path%"${custom_path##*[![:space:]]}"}"
-        while [[ "$custom_path" == /* ]]; do custom_path="${custom_path#/}"; done
-        while [[ "$custom_path" == */ ]]; do custom_path="${custom_path%/}"; done
-        [ -n "$custom_path" ] && CLOUD_PATH="$custom_path"
+        local custom_path=""
+        if custom_path=$(normalize_cloud_path "$(cat "$CLOUD_PATH_FILE" 2>/dev/null)") && [ -n "$custom_path" ]; then
+            CLOUD_PATH="$custom_path"
+        fi
     fi
 }
 
@@ -2656,6 +2687,321 @@ read_long_token() {
     printf '%s' "$extracted"
 }
 
+# 检查本机其它已安装实例是否正在使用指定云端目录或其子目录
+find_other_instances_using_cloud_path() {
+    local target_p="$1"
+    [ -z "$target_p" ] && return 1
+    local idx cp_file other_p norm_p hits=""
+    for idx in $(seq 1 "$MAX_INSTANCES"); do
+        [ "$idx" -eq "$CURRENT_INSTANCE" ] && continue
+        [ -f "/root/SillyTavern_${idx}/config.yaml" ] || continue
+        other_p="SillyTavern_${idx}_Backups"
+        cp_file="/root/.st${idx}_cloud_path"
+        if [ -f "$cp_file" ]; then
+            if norm_p=$(normalize_cloud_path "$(cat "$cp_file" 2>/dev/null)") && [ -n "$norm_p" ]; then
+                other_p="$norm_p"
+            fi
+        fi
+        if [ "$other_p" == "$target_p" ] || [[ "$other_p" == "$target_p/"* ]]; then
+            hits="${hits:+${hits}, }实例${idx}(${other_p})"
+        fi
+    done
+    if [ -n "$hits" ]; then
+        printf '%s' "$hits"
+        return 0
+    fi
+    return 1
+}
+
+# 修改云端备份目录路径，并同步在网盘创建或重命名/迁移原目录
+change_cloud_folder_interactive() {
+    local old_path="$CLOUD_PATH"
+    local cur_remote
+    cur_remote=$(get_rclone_remote)
+
+    echo -e "--------------------------------------------------------------"
+    echo -e "当前云端目录: ${CYAN}${old_path}${NC}"
+    if [ -n "$cur_remote" ]; then
+        echo -e "当前活跃云盘: ${GREEN}${cur_remote}${NC}（修改后将同步在网盘创建或重命名/迁移目录）"
+    else
+        echo -e "当前活跃云盘: ${YELLOW}未配置${NC}（将先保存目录配置，后续配置云盘后自动生效）"
+    fi
+    echo -e "提示: 支持多级目录路径，例如输入 ${CYAN}st/yang${NC} 可将备份统一归拢在网盘 st 文件夹下"
+    echo -e "--------------------------------------------------------------"
+
+    local raw_new_path="" new_path=""
+    read -r -p "请输入新的云端目录路径 (直接回车取消): " raw_new_path
+    if [ -z "${raw_new_path//[[:space:]]/}" ]; then
+        info "已取消"
+        return 0
+    fi
+
+    if ! new_path=$(normalize_cloud_path "$raw_new_path") || [ -z "$new_path" ]; then
+        error "无效目录路径（不能仅包含斜杠或空白，且不能包含 . 或 .. 路径段）"
+        return 1
+    fi
+
+    local mk_err=""
+    if [ "$new_path" == "$old_path" ]; then
+        echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+        if [ -n "$cur_remote" ]; then
+            info "路径未变 ($CLOUD_PATH)，正在检查并确保网盘目录已创建..."
+            if mk_err=$(rclone mkdir "${cur_remote}:${CLOUD_PATH}" 2>&1); then
+                success "网盘目录已就绪: ${cur_remote}:${CLOUD_PATH}"
+            else
+                warn "网盘目录检查/创建失败: $(echo "$mk_err" | tail -n 2 | tr '\n' ' ' | head -c 180)"
+            fi
+        else
+            info "输入路径与当前一致 ($CLOUD_PATH)，无需修改"
+        fi
+        return 0
+    fi
+
+    if [ -z "$cur_remote" ]; then
+        CLOUD_PATH="$new_path"
+        echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+        success "云端目录已改为: $CLOUD_PATH（当前未配置云盘，配置后将自动创建此目录）"
+        return 0
+    fi
+
+    info "正在检查网盘 (${cur_remote}) 上的原目录: ${old_path} ..."
+    local old_lsf="" old_rc=0
+    old_lsf=$(rclone lsf "${cur_remote}:${old_path}/" 2>&1) || old_rc=$?
+
+    if [ "$old_rc" -ne 0 ]; then
+        if [ "$old_rc" -eq 3 ] || echo "$old_lsf" | grep -qiE 'directory not found|dir not found'; then
+            info "网盘上尚无原目录 ${old_path}，正在直接创建新目录: ${new_path} ..."
+            if mk_err=$(rclone mkdir "${cur_remote}:${new_path}" 2>&1); then
+                CLOUD_PATH="$new_path"
+                echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+                success "云端目录已改为: $CLOUD_PATH（已在网盘 ${cur_remote} 创建就绪）"
+            else
+                CLOUD_PATH="$new_path"
+                echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+                warn "本地云端目录已改为: $CLOUD_PATH，但网盘创建目录失败（请检查授权是否过期）"
+                echo -e "${YELLOW}rclone 报错: $(echo "$mk_err" | tail -n 2 | tr '\n' ' ' | head -c 180)${NC}"
+            fi
+        else
+            CLOUD_PATH="$new_path"
+            echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+            warn "本地云端目录已改为: $CLOUD_PATH，但当前无法连接网盘 ${cur_remote}（若网盘存在旧目录 ${old_path}，重新授权后请留意整理）"
+            echo -e "${YELLOW}rclone 报错: $(echo "$old_lsf" | tail -n 2 | tr '\n' ' ' | head -c 180)${NC}"
+        fi
+        return 0
+    fi
+
+    local shared_by=""
+    shared_by=$(find_other_instances_using_cloud_path "$old_path" || true)
+
+    # 原目录为空文件夹
+    if [ -z "$old_lsf" ]; then
+        if [ -n "$shared_by" ] || [[ "$new_path" == "$old_path/"* ]]; then
+            if mk_err=$(rclone mkdir "${cur_remote}:${new_path}" 2>&1); then
+                CLOUD_PATH="$new_path"
+                echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+                success "云端目录已改为: $CLOUD_PATH（已在网盘 ${cur_remote} 创建就绪）"
+            else
+                error "网盘创建新目录失败，未修改当前路径: $(echo "$mk_err" | tail -n 2 | tr '\n' ' ' | head -c 180)"
+                return 1
+            fi
+            return 0
+        fi
+
+        local mv_empty_ans=""
+        read -r -p "检测到网盘 (${cur_remote}) 存在空的原目录 \"${old_path}\"，是否同步重命名为 \"${new_path}\"? [Y/n] (默认 Y): " mv_empty_ans
+        if mk_err=$(rclone mkdir "${cur_remote}:${new_path}" 2>&1); then
+            if [[ ! "$mv_empty_ans" =~ ^[nN]$ ]]; then
+                rclone rmdir "${cur_remote}:${old_path}" >/dev/null 2>&1 || true
+                CLOUD_PATH="$new_path"
+                echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+                success "云端目录已同步重命名为: $CLOUD_PATH"
+            else
+                CLOUD_PATH="$new_path"
+                echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+                success "云端目录已改为: $CLOUD_PATH（已在网盘创建新目录，原空目录 ${old_path} 保留）"
+            fi
+        else
+            error "网盘创建新目录失败，未修改当前路径: $(echo "$mk_err" | tail -n 2 | tr '\n' ' ' | head -c 180)"
+            return 1
+        fi
+        return 0
+    fi
+
+    # 原目录非空：分类统计直接子项
+    local -a own_inst_files=() unprefixed_files=() foreign_files=() sub_dirs=()
+    local entry inst_num
+    while IFS= read -r entry; do
+        [ -z "$entry" ] && continue
+        if [[ "$entry" == */ ]]; then
+            sub_dirs+=("$entry")
+        elif [[ "$entry" =~ ^ST([0-9]+)_Backup_ ]]; then
+            inst_num=$((10#${BASH_REMATCH[1]}))
+            if [ "$inst_num" -eq "$CURRENT_INSTANCE" ]; then
+                own_inst_files+=("$entry")
+            else
+                foreign_files+=("$entry")
+            fi
+        else
+            unprefixed_files+=("$entry")
+        fi
+    done <<< "$old_lsf"
+
+    local is_overlap=0
+    if [[ "$new_path" == "$old_path/"* ]] || [[ "$old_path" == "$new_path/"* ]]; then
+        is_overlap=1
+    fi
+
+    local use_file_level_move=0
+    if [ "$is_overlap" -eq 1 ] || [ -n "$shared_by" ] || [ ${#foreign_files[@]} -gt 0 ]; then
+        use_file_level_move=1
+    elif [ ${#sub_dirs[@]} -gt 0 ]; then
+        echo -e "检测到网盘 (${cur_remote}) 原目录 \"${old_path}\" 下含直接文件 $(( ${#own_inst_files[@]} + ${#unprefixed_files[@]} )) 个，以及子目录 ${#sub_dirs[@]} 个。"
+        echo -e "  1. 整体迁移/重命名整个目录（含全部文件与子目录，默认）"
+        echo -e "  2. 仅迁移本实例备份文件（保留原目录中的子目录不动）"
+        echo -e "  3. 不迁移旧文件，仅在网盘新建目标目录 \"${new_path}\""
+        echo -e "  0. 取消修改"
+        local sub_choice=""
+        read -r -p "请选择 [1/2/3/0, 默认 1]: " sub_choice
+        sub_choice="${sub_choice:-1}"
+        case "$sub_choice" in
+            1) use_file_level_move=0 ;;
+            2) use_file_level_move=1 ;;
+            3)
+                info "正在网盘创建新目录: ${new_path} ..."
+                if mk_err=$(rclone mkdir "${cur_remote}:${new_path}" 2>&1); then
+                    CLOUD_PATH="$new_path"
+                    echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+                    success "云端目录已改为: $CLOUD_PATH（已在网盘创建新目录，原目录 ${old_path} 保留未动）"
+                else
+                    CLOUD_PATH="$new_path"
+                    echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+                    warn "本地配置已改为: $CLOUD_PATH，但网盘创建新目录失败: $(echo "$mk_err" | tail -n 2 | tr '\n' ' ' | head -c 180)"
+                fi
+                return 0
+                ;;
+            *)
+                info "已取消"
+                return 0
+                ;;
+        esac
+    fi
+
+    if [ "$use_file_level_move" -eq 1 ]; then
+        local -a movable_files=("${own_inst_files[@]}")
+        if [ -z "$shared_by" ] && [ ${#foreign_files[@]} -eq 0 ] && [ ${#sub_dirs[@]} -eq 0 ]; then
+            movable_files+=("${unprefixed_files[@]}")
+        fi
+
+        if [ ${#movable_files[@]} -eq 0 ]; then
+            info "原目录 \"${old_path}\" 下无本实例可迁移文件，正在网盘创建新目录: ${new_path} ..."
+            if mk_err=$(rclone mkdir "${cur_remote}:${new_path}" 2>&1); then
+                if [ -z "$shared_by" ] && [[ "$old_path" == "$new_path/"* ]]; then
+                    rclone rmdir "${cur_remote}:${old_path}" >/dev/null 2>&1 || true
+                fi
+                CLOUD_PATH="$new_path"
+                echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+                success "云端目录已改为: $CLOUD_PATH（已在网盘 ${cur_remote} 创建就绪）"
+            else
+                error "网盘创建新目录失败，未修改当前路径: $(echo "$mk_err" | tail -n 2 | tr '\n' ' ' | head -c 180)"
+                return 1
+            fi
+            return 0
+        fi
+
+        local extra_note=""
+        [ -n "$shared_by" ] && extra_note="${extra_note}（原目录关联 ${shared_by}，仅迁移本实例文件）"
+        [ ${#foreign_files[@]} -gt 0 ] && extra_note="${extra_note}（已自动跳过其它实例备份 ${#foreign_files[@]} 个）"
+        echo -e "检测到网盘 (${cur_remote}) 原目录 \"${old_path}\" 下有 ${CYAN}${#movable_files[@]} 个${NC}本实例备份文件可迁移${extra_note}。"
+        local mv_part_ans=""
+        read -r -p "是否将这些文件同步移入网盘新目录 \"${new_path}\"? [Y/n] (默认 Y): " mv_part_ans
+        if [[ ! "$mv_part_ans" =~ ^[nN]$ ]]; then
+            if ! mk_err=$(rclone mkdir "${cur_remote}:${new_path}" 2>&1); then
+                error "网盘创建目标目录失败，已取消修改: $(echo "$mk_err" | tail -n 2 | tr '\n' ' ' | head -c 180)"
+                return 1
+            fi
+            info "正在网盘服务端逐个迁移文件 (${#movable_files[@]} 个): ${old_path} -> ${new_path} ..."
+            local mv_ok=0 mv_fail=0 mf
+            for mf in "${movable_files[@]}"; do
+                if rclone moveto "${cur_remote}:${old_path}/${mf}" "${cur_remote}:${new_path}/${mf}"; then
+                    ((++mv_ok))
+                else
+                    ((++mv_fail))
+                fi
+            done
+            if [ "$mv_fail" -eq 0 ]; then
+                if [ -z "$shared_by" ] && [[ "$new_path" != "$old_path/"* ]]; then
+                    rclone rmdir "${cur_remote}:${old_path}" >/dev/null 2>&1 || true
+                fi
+                CLOUD_PATH="$new_path"
+                echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+                success "云端目录已改为: $CLOUD_PATH（已同步迁移 ${mv_ok} 个文件）"
+            else
+                warn "已迁移 ${mv_ok} 个文件，另有 ${mv_fail} 个文件迁移失败；请检查网盘目录"
+                local force_part_ans=""
+                read -r -p "是否仍将本实例云端目录切换为 \"${new_path}\"? [Y/n] (默认 Y): " force_part_ans
+                if [[ ! "$force_part_ans" =~ ^[nN]$ ]]; then
+                    CLOUD_PATH="$new_path"
+                    echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+                    warn "已切换云端目录为: $CLOUD_PATH"
+                fi
+            fi
+        else
+            info "保留原目录文件不迁移，正在网盘创建新目录: ${new_path} ..."
+            if mk_err=$(rclone mkdir "${cur_remote}:${new_path}" 2>&1); then
+                CLOUD_PATH="$new_path"
+                echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+                success "云端目录已改为: $CLOUD_PATH（已在网盘创建新目录，原目录文件保留未动）"
+            else
+                CLOUD_PATH="$new_path"
+                echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+                warn "本地配置已改为: $CLOUD_PATH，但网盘创建新目录失败: $(echo "$mk_err" | tail -n 2 | tr '\n' ' ' | head -c 180)"
+            fi
+        fi
+        return 0
+    fi
+
+    # 常规独立目录（无父子重叠、无其它实例共用）：使用 rclone move 服务端整目录重命名/合并迁移
+    local total_direct_files=$(( ${#own_inst_files[@]} + ${#unprefixed_files[@]} ))
+    if [ ${#sub_dirs[@]} -eq 0 ]; then
+        echo -e "检测到网盘 (${cur_remote}) 存在原目录 \"${old_path}\"（含文件 ${total_direct_files} 个）。"
+        local mv_all_ans=""
+        read -r -p "是否将网盘上的 \"${old_path}\" 同步重命名/迁移为 \"${new_path}\"? [Y/n] (默认 Y): " mv_all_ans
+        if [[ "$mv_all_ans" =~ ^[nN]$ ]]; then
+            info "已保留原目录不迁移，正在网盘创建新目录: ${new_path} ..."
+            if mk_err=$(rclone mkdir "${cur_remote}:${new_path}" 2>&1); then
+                CLOUD_PATH="$new_path"
+                echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+                success "云端目录已改为: $CLOUD_PATH（已在网盘创建新目录，原目录 ${old_path} 保留未动）"
+            else
+                CLOUD_PATH="$new_path"
+                echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+                warn "本地配置已改为: $CLOUD_PATH，但网盘创建新目录失败: $(echo "$mk_err" | tail -n 2 | tr '\n' ' ' | head -c 180)"
+            fi
+            return 0
+        fi
+    fi
+
+    info "正在网盘服务端同步迁移目录: ${cur_remote}:${old_path} -> ${cur_remote}:${new_path} ..."
+    if rclone move "${cur_remote}:${old_path}" "${cur_remote}:${new_path}" --delete-empty-src-dirs --progress; then
+        rclone mkdir "${cur_remote}:${new_path}" >/dev/null 2>&1 || true
+        rclone rmdir "${cur_remote}:${old_path}" >/dev/null 2>&1 || true
+        CLOUD_PATH="$new_path"
+        echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+        success "云端目录已同步重命名/迁移为: $CLOUD_PATH"
+    else
+        error "网盘目录迁移失败，为防备份路径脱节，当前仍保留原路径: $CLOUD_PATH"
+        local force_local_ans=""
+        read -r -p "是否仅将本地配置强制改为 \"${new_path}\"（网盘文件稍后手动处理）? [y/N] (默认 N): " force_local_ans
+        if [[ "$force_local_ans" =~ ^[yY]$ ]]; then
+            CLOUD_PATH="$new_path"
+            echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
+            warn "已仅将本地云端目录配置改为: $CLOUD_PATH"
+        fi
+        return 1
+    fi
+    return 0
+}
+
 cloud_menu() {
     while true; do
         clear
@@ -2734,7 +3080,7 @@ cloud_menu() {
         echo -e "  5. 从云端下载备份"
         echo -e "  6. 定时自动上传设置"
         echo -e "  7. 删除云盘配置"
-        echo -e "  8. 修改云端文件夹名"
+        echo -e "  8. 修改云端目录路径 (支持 st/子目录 同步改名/迁移)"
         echo -e "  9. 切换活跃云盘（同时配置两个时使用）"
         echo -e " 10. 立即执行一次自动云备份 / 查看备份日志"
         echo -e "--------------------------------------------------------------"
@@ -3109,26 +3455,7 @@ cloud_menu() {
                 fi
                 ;;
             8)
-                echo -e "当前云端文件夹: ${CYAN}${CLOUD_PATH}${NC}"
-                local raw_new_path="" new_path=""
-                read -p "请输入新的文件夹名 (直接回车取消): " raw_new_path
-                if [ -z "$raw_new_path" ]; then
-                    info "已取消"
-                else
-                    new_path="$raw_new_path"
-                    new_path="${new_path#"${new_path%%[![:space:]]*}"}"
-                    new_path="${new_path%"${new_path##*[![:space:]]}"}"
-                    while [[ "$new_path" == /* ]]; do new_path="${new_path#/}"; done
-                    while [[ "$new_path" == */ ]]; do new_path="${new_path%/}"; done
-                    while [[ "$new_path" == *//* ]]; do new_path="${new_path//\/\//\/}"; done
-                    if [ -z "$new_path" ]; then
-                        error "无效文件夹名（不能仅包含斜杠或空白）"
-                    else
-                        CLOUD_PATH="$new_path"
-                        echo "$CLOUD_PATH" > "$CLOUD_PATH_FILE"
-                        success "云端文件夹已改为: $CLOUD_PATH"
-                    fi
-                fi
+                change_cloud_folder_interactive
                 ;;
             9)
                 local remotes_list
