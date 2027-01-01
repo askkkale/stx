@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # =================================================================
-# SillyTavern 管理脚本 (stx) - v3.10 多实例版
+# SillyTavern 管理脚本 (stx) - v3.11 多实例版
 # =================================================================
 # 支持在同一台服务器上运行多个独立的 SillyTavern 实例（上限可自选 1~20，默认 5）
 # 用法:
@@ -16,6 +16,14 @@
 # 与单实例版的 st 命令相互独立，可在同一台机器共存
 # 路径布局: 实例 N -> /root/SillyTavern_N (stN.service, /root/stN_backups, 建议端口 8001 起排)
 #           /root/SillyTavern 由单实例 st 版专用，本脚本不使用
+# =================================================================
+# v3.11 变更:
+#   - 新增: 停用封存防自启机制——[2. 停止酒馆] 同步禁用 systemd 开机自启并可选一键暂停该实例的
+#     每日定时备份（保留历史备份包不删）；[1. 启动酒馆] / [3. 重启服务] 自动恢复开机自启
+#   - 升级: [10. 定时重启配置] 改用 `systemctl try-restart`（仅重启运行中实例，不再半夜唤醒已停用
+#     实例），并在交互启动时自动将旧版 `systemctl restart stN.service` 定时任务平滑迁移为 `try-restart`
+#   - 优化: `stx ls`、实例选择器、多实例面板与主菜单顶栏清晰区分「● 已停用 (不自启)」与异常「● 已停止」，
+#     [13. 多实例管理] 新增快速启动/停用封存入口；已停用实例修改端口/账号/升级/恢复时保持停用不误拉起
 # =================================================================
 # v3.10 变更:
 #   - 新增: 纯本地定时备份模式（免 rclone / 免云盘授权）——支持设置每日自动本地备份时间与自定义
@@ -87,7 +95,7 @@
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # --- 常量 ---
-STX_VERSION="v3.10"
+STX_VERSION="v3.11"
 DEFAULT_MAX_INSTANCES=5
 HARD_MAX_INSTANCES=20
 MAX_INSTANCES=$DEFAULT_MAX_INSTANCES
@@ -197,6 +205,7 @@ load_instance() {
     ACTIVE_REMOTE_FILE="/root/.st${id}_active_remote"
     LOCAL_RETENTION_FILE="/root/.st${id}_local_keep_days"
     NOTE_FILE="/root/.st${id}_note"
+    DISABLED_FLAG_FILE="/root/.st${id}_disabled"
     CLOUD_PATH="SillyTavern_${id}_Backups"
     CONFIG_FILE="$ST_DIR/config.yaml"
     # 加载用户自定义的云端文件夹名（若存在，自动剥离首尾空白与斜杠）
@@ -261,6 +270,7 @@ migrate_legacy_instance1() {
     [ -f /root/.st_active_remote ]   && mv /root/.st_active_remote /root/.st1_active_remote
     [ -f /root/.st_local_keep_days ] && mv /root/.st_local_keep_days /root/.st1_local_keep_days
     [ -f /root/.st_note ]            && mv /root/.st_note /root/.st1_note
+    [ -f /root/.st_disabled ]        && mv /root/.st_disabled /root/.st1_disabled
     [ -f /etc/caddy/.st_domain ]     && mv /etc/caddy/.st_domain /etc/caddy/.st1_domain
 
     # 迁移 rclone remote: st-gdrive -> st1-gdrive, st-onedrive -> st1-onedrive
@@ -300,8 +310,8 @@ migrate_legacy_instance1() {
         printf '%s\n' "$old_cron" | awk -v st_bin="$ST_BIN" -v has_cb1="$has_cb1" -v has_lb1="$has_lb1" '
             /^[[:space:]]*#/ { print; next }
             {
-                if ($0 ~ /systemctl[[:space:]]+restart[[:space:]]+st\.service([[:space:]]|$)/) {
-                    gsub(/systemctl[[:space:]]+restart[[:space:]]+st\.service([[:space:]]|$)/, "systemctl restart st1.service ")
+                if ($0 ~ /systemctl[[:space:]]+(try-)?restart[[:space:]]+st\.service([[:space:]]|$)/) {
+                    gsub(/systemctl[[:space:]]+(try-)?restart[[:space:]]+st\.service([[:space:]]|$)/, "systemctl try-restart st1.service ")
                     sub(/[[:space:]]+$/, "")
                 }
                 if ($0 ~ /--cloud-backup[ \t]*$/) {
@@ -340,6 +350,7 @@ migrate_legacy_instance1() {
     load_instance 1
     install_service_file
     systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
+    rm -f "$DISABLED_FLAG_FILE"
     systemctl start "$SERVICE_NAME"
     sleep 2
     if check_status; then
@@ -562,6 +573,34 @@ check_status() {
     systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null
 }
 
+# 判断当前实例是否已被设为禁用开机自启（停用封存态）
+is_autostart_disabled() {
+    local en_state
+    en_state=$(systemctl is-enabled "$SERVICE_NAME" 2>/dev/null || true)
+    case "$en_state" in
+        disabled|masked) return 0 ;;
+        enabled|enabled-runtime|static|indirect|generated) return 1 ;;
+    esac
+    [ -f "${DISABLED_FLAG_FILE:-/root/.st${CURRENT_INSTANCE}_disabled}" ] && return 0
+    return 1
+}
+
+get_instance_status_badge() {
+    if check_status; then
+        if is_autostart_disabled; then
+            echo "${GREEN}● 运行中${NC} ${YELLOW}(未开自启)${NC}"
+        else
+            echo "${GREEN}● 运行中${NC}"
+        fi
+    else
+        if is_autostart_disabled; then
+            echo "${YELLOW}● 已停用 (不自启)${NC}"
+        else
+            echo "${RED}● 已停止${NC}"
+        fi
+    fi
+}
+
 show_startup_failure_logs() {
     if command -v journalctl &>/dev/null; then
         echo -e "${YELLOW}--- 最近 15 行服务日志 ($SERVICE_NAME) ---${NC}"
@@ -719,6 +758,120 @@ clean_local_cron() {
         $0 !~ /^[[:space:]]*#/ && $0 ~ ("--local-backup[ \t]+" n "[ \t]*$") { next }
         { print }
     ' | crontab - 2>/dev/null
+}
+
+# --- 定时重启 cron 条目管理（统一采用 try-restart，仅重启运行中实例，不唤醒已停用实例）---
+# 注意：仅匹配带编号的 stN.service，绝不触碰单实例版的 st.service
+get_restart_cron_line() {
+    local n="$1"
+    crontab -l 2>/dev/null | awk -v n="$n" '
+        $0 !~ /^[[:space:]]*#/ && $0 ~ ("systemctl[[:space:]]+(try-)?restart[[:space:]]+st" n "\\.service([[:space:]]|$)") { print; exit }
+    '
+}
+
+clean_restart_cron() {
+    local n="$1"
+    local existing
+    existing=$(crontab -l 2>/dev/null) || return 0
+    [ -z "$existing" ] && return 0
+    printf '%s\n' "$existing" | awk -v n="$n" '
+        $0 !~ /^[[:space:]]*#/ && $0 ~ ("systemctl[[:space:]]+(try-)?restart[[:space:]]+st" n "\\.service([[:space:]]|$)") { next }
+        { print }
+    ' | crontab - 2>/dev/null
+}
+
+upgrade_legacy_restart_crons() {
+    command -v crontab &>/dev/null || return 0
+    local existing
+    existing=$(crontab -l 2>/dev/null) || return 0
+    [ -z "$existing" ] && return 0
+    if ! printf '%s\n' "$existing" | awk '
+        $0 !~ /^[[:space:]]*#/ && $0 ~ /systemctl[[:space:]]+restart[[:space:]]+st[0-9]+\.service([[:space:]]|$)/ { found=1 }
+        END { exit !found }
+    '; then
+        return 0
+    fi
+    printf '%s\n' "$existing" | awk '
+        $0 !~ /^[[:space:]]*#/ && $0 ~ /systemctl[[:space:]]+try-restart[[:space:]]+st[0-9]+\.service([[:space:]]|$)/ {
+            tmp = $0
+            sub(/^.*systemctl[[:space:]]+try-restart[[:space:]]+st/, "", tmp)
+            sub(/\.service.*$/, "", tmp)
+            has_try[tmp] = 1
+        }
+        { lines[++cnt] = $0 }
+        END {
+            for (i = 1; i <= cnt; i++) {
+                line = lines[i]
+                if (line !~ /^[[:space:]]*#/ && line ~ /systemctl[[:space:]]+restart[[:space:]]+st[0-9]+\.service([[:space:]]|$)/) {
+                    tmp = line
+                    sub(/^.*systemctl[[:space:]]+restart[[:space:]]+st/, "", tmp)
+                    sub(/\.service.*$/, "", tmp)
+                    if (has_try[tmp]) {
+                        continue
+                    }
+                    sub(/systemctl[[:space:]]+restart[[:space:]]+st/, "systemctl try-restart st", line)
+                    has_try[tmp] = 1
+                }
+                print line
+            }
+        }
+    ' | crontab - 2>/dev/null
+}
+
+start_current_instance() {
+    if ! check_status; then
+        systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
+        rm -f "$DISABLED_FLAG_FILE"
+        systemctl start "$SERVICE_NAME"
+        sleep 2
+        if check_status; then
+            success "实例 $CURRENT_INSTANCE 启动成功（已开启开机自启）"
+            return 0
+        else
+            error "启动失败，请查看下方报错或主菜单 [8]："
+            show_startup_failure_logs
+            return 1
+        fi
+    else
+        if is_autostart_disabled; then
+            systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
+            rm -f "$DISABLED_FLAG_FILE"
+            success "实例 $CURRENT_INSTANCE 已在运行，已同步恢复开机自启"
+        else
+            warn "实例 $CURRENT_INSTANCE 已在运行"
+        fi
+        return 0
+    fi
+}
+
+stop_current_instance() {
+    systemctl stop "$SERVICE_NAME" 2>/dev/null
+    systemctl disable "$SERVICE_NAME" >/dev/null 2>&1
+    touch "$DISABLED_FLAG_FILE" 2>/dev/null || true
+    upgrade_legacy_restart_crons
+    success "实例 $CURRENT_INSTANCE 已停止并禁用开机自启（定时重启任务不会唤醒已停用实例）"
+
+    local stop_lc stop_cc
+    stop_lc=$(get_local_cron_line "$CURRENT_INSTANCE")
+    stop_cc=$(get_cloud_cron_line "$CURRENT_INSTANCE")
+    if [ -n "$stop_lc" ] || [ -n "$stop_cc" ]; then
+        local stop_sched_desc=""
+        [ -n "$stop_lc" ] && stop_sched_desc="本地定时备份 (每天 $(cron_line_to_bj_time "$stop_lc"))"
+        if [ -n "$stop_cc" ]; then
+            [ -n "$stop_sched_desc" ] && stop_sched_desc="${stop_sched_desc} + "
+            stop_sched_desc="${stop_sched_desc}云端定时备份 (每天 $(cron_line_to_bj_time "$stop_cc"))"
+        fi
+        echo -e "${YELLOW}检测到本实例开启了每日定时备份：${stop_sched_desc}${NC}"
+        local pause_bk=""
+        read -p "停用期间是否一并暂停/关闭每日定时备份（已有备份文件保留不删）? [y/N] (默认 N 保留): " pause_bk
+        if [[ "$pause_bk" =~ ^[yY]$ ]]; then
+            [ -n "$stop_lc" ] && clean_local_cron "$CURRENT_INSTANCE"
+            [ -n "$stop_cc" ] && clean_cloud_cron "$CURRENT_INSTANCE"
+            success "已关闭实例 $CURRENT_INSTANCE 的每日定时备份（历史备份包均完整保留）"
+        else
+            info "已保留每日定时备份任务"
+        fi
+    fi
 }
 
 get_local_keep_days() {
@@ -1380,6 +1533,7 @@ install_st() {
 
     install_service_file
     systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
+    rm -f "$DISABLED_FLAG_FILE"
     systemctl start "$SERVICE_NAME"
     if [ -f "$CADDY_DOMAIN_FILE" ] || [ -n "$prev_port" ]; then
         sync_caddy_port "$prev_port" "$custom_port"
@@ -2949,6 +3103,10 @@ data_menu() {
                                fi
                            fi
                            if [ $safety_ok -eq 1 ]; then
+                               local was_disabled_res=0
+                               if ! check_status && is_autostart_disabled; then
+                                   was_disabled_res=1
+                               fi
                                systemctl stop "$SERVICE_NAME"
                                local data_root="$ST_DIR/data"
                                local data_bak="${ST_DIR}/data.restore_old"
@@ -2964,11 +3122,15 @@ data_menu() {
                                    [ -d "$data_bak" ] && mv "$data_bak" "$data_root"
                                    warn "已回滚，原数据未受影响"
                                fi
-                               systemctl start "$SERVICE_NAME"
-                               sleep 1
-                               if ! check_status; then
-                                   error "数据恢复后服务未能正常启动，请检查下方报错："
-                                   show_startup_failure_logs
+                               if [ $was_disabled_res -eq 1 ]; then
+                                   info "当前实例处于已停用状态，数据已恢复并保持停用（如需启动请选主菜单 [1]）"
+                               else
+                                   systemctl start "$SERVICE_NAME"
+                                   sleep 1
+                                   if ! check_status; then
+                                       error "数据恢复后服务未能正常启动，请检查下方报错："
+                                       show_startup_failure_logs
+                                   fi
                                fi
                            fi
                        fi
@@ -3000,7 +3162,7 @@ calibrate_timezone_shanghai() {
                 h="${BASH_REMATCH[2]}"
                 rest="${BASH_REMATCH[3]}"
                 if [ "$((10#$m))" -le 59 ] && [ "$((10#$h))" -le 23 ] && \
-                   [[ "$rest" =~ (systemctl[[:space:]]+restart[[:space:]]+st[0-9]*\.service|--(cloud|local)-backup([[:space:]]+[0-9]+)?)[[:space:]]*$ ]]; then
+                   [[ "$rest" =~ (systemctl[[:space:]]+(try-)?restart[[:space:]]+st[0-9]*\.service|--(cloud|local)-backup([[:space:]]+[0-9]+)?)[[:space:]]*$ ]]; then
                     bj_h=$(local_to_bj_hour "$h")
                     line="$((10#$m)) $bj_h * * * $rest"
                     ((++converted))
@@ -3023,23 +3185,28 @@ calibrate_timezone_shanghai() {
     fi
 }
 
-# 定时重启
+# 定时重启（统一使用 systemctl try-restart：仅重启运行中实例，绝不唤醒已停止/已停用实例）
 cron_menu() {
     check_dependencies
-    local cron_cmd="systemctl restart $SERVICE_NAME"
+    upgrade_legacy_restart_crons
+    local cron_cmd="systemctl try-restart $SERVICE_NAME"
     while true; do
         clear
         echo -e "=============================================================="
         echo -e "   定时重启配置 [实例 $CURRENT_INSTANCE]"
         echo -e "=============================================================="
         echo -e "当前时间: $(TZ="$BJ_TZ" date "+%Y-%m-%d %H:%M:%S") (北京时间)"
-        if crontab -l 2>/dev/null | grep -qF "$cron_cmd"; then
-            local r_line t_bj_disp
-            r_line=$(crontab -l 2>/dev/null | grep -F "$cron_cmd" | head -1)
+        local r_line=""
+        r_line=$(get_restart_cron_line "$CURRENT_INSTANCE")
+        if [ -n "$r_line" ]; then
+            local t_bj_disp
             t_bj_disp=$(cron_line_to_bj_time "$r_line")
-            echo -e "当前配置: ${GREEN}每天 ${t_bj_disp} (北京时间) 自动重启${NC}"
+            echo -e "当前配置: ${GREEN}每天 ${t_bj_disp} (北京时间) 自动重启${NC} ${CYAN}(仅运行中生效，已停用不唤醒)${NC}"
         else
             echo -e "当前配置: ${RED}未启用${NC}"
+        fi
+        if ! check_status; then
+            echo -e "实例状态: ${YELLOW}当前实例未运行，定时重启触发时会自动跳过，不会拉起本实例${NC}"
         fi
         echo -e "--------------------------------------------------------------"
         echo -e "  1. 设置重启时间"
@@ -3058,10 +3225,11 @@ cron_menu() {
                else
                    local h_local
                    h_local=$(bj_to_local_hour "$h")
-                   (crontab -l 2>/dev/null | grep -vF "$cron_cmd"; echo "0 $h_local * * * $cron_cmd") | crontab -
-                   success "已设置: 每天 ${h}:00 (北京时间)"
+                   clean_restart_cron "$CURRENT_INSTANCE"
+                   (crontab -l 2>/dev/null; echo "0 $h_local * * * $cron_cmd") | crontab -
+                   success "已设置: 每天 ${h}:00 (北京时间) 自动重启（仅在实例运行中生效，停用期间不唤醒）"
                fi ;;
-            2) crontab -l 2>/dev/null | grep -vF "$cron_cmd" | crontab -; success "已关闭" ;;
+            2) clean_restart_cron "$CURRENT_INSTANCE"; success "已关闭定时重启" ;;
             3)
                 warn "此操作会修改整机时区为 Asia/Shanghai（酒馆定时任务会自动重算保持北京时间不变）"
                 read -p "确认继续? (y/n): " c
@@ -3106,6 +3274,10 @@ get_current_version_label() {
 switch_to_tag() {
     local tag="$1"
     [ -z "$tag" ] && return 1
+    local was_disabled=0
+    if ! check_status && is_autostart_disabled; then
+        was_disabled=1
+    fi
     create_backup_auto
     systemctl stop "$SERVICE_NAME" >/dev/null 2>&1
 
@@ -3119,23 +3291,35 @@ switch_to_tag() {
         info "安装依赖..."
         run_npm_in_dir "$ST_DIR" install --no-audit --no-fund --omit=dev --quiet || { error "npm install 失败"; exit 1; }
     ); then
-        systemctl start "$SERVICE_NAME" >/dev/null 2>&1
-        warn "切换失败，已尝试重新拉起原服务"
+        if [ $was_disabled -eq 1 ]; then
+            warn "切换失败（当前实例保持已停用状态）"
+        else
+            systemctl start "$SERVICE_NAME" >/dev/null 2>&1
+            warn "切换失败，已尝试重新拉起原服务"
+        fi
         return 1
     fi
 
-    systemctl start "$SERVICE_NAME" >/dev/null 2>&1
-    sleep 2
-    if check_status; then
-        success "已切换并启动：$tag"
+    if [ $was_disabled -eq 1 ]; then
+        success "已切换至 $tag（当前实例处于已停用状态，保持不启动；如需启动请选主菜单 [1]）"
     else
-        error "启动失败，请查看下方报错或主菜单 [8]："
-        show_startup_failure_logs
+        systemctl start "$SERVICE_NAME" >/dev/null 2>&1
+        sleep 2
+        if check_status; then
+            success "已切换并启动：$tag"
+        else
+            error "启动失败，请查看下方报错或主菜单 [8]："
+            show_startup_failure_logs
+        fi
     fi
 }
 
 back_to_branch_latest() {
     local branch="${1:-release}"
+    local was_disabled=0
+    if ! check_status && is_autostart_disabled; then
+        was_disabled=1
+    fi
     create_backup_auto
     systemctl stop "$SERVICE_NAME" >/dev/null 2>&1
 
@@ -3149,18 +3333,26 @@ back_to_branch_latest() {
         info "安装依赖..."
         run_npm_in_dir "$ST_DIR" install --no-audit --no-fund --omit=dev --quiet || { error "npm install 失败"; exit 1; }
     ); then
-        systemctl start "$SERVICE_NAME" >/dev/null 2>&1
-        warn "切换分支失败，已尝试重新拉起原服务"
+        if [ $was_disabled -eq 1 ]; then
+            warn "切换分支失败（当前实例保持已停用状态）"
+        else
+            systemctl start "$SERVICE_NAME" >/dev/null 2>&1
+            warn "切换分支失败，已尝试重新拉起原服务"
+        fi
         return 1
     fi
 
-    systemctl start "$SERVICE_NAME" >/dev/null 2>&1
-    sleep 2
-    if check_status; then
-        success "已无损切回 $branch 最新并启动"
+    if [ $was_disabled -eq 1 ]; then
+        success "已无损切回 $branch 最新（当前实例处于已停用状态，保持不启动；如需启动请选主菜单 [1]）"
     else
-        error "启动失败，请查看下方报错或主菜单 [8]："
-        show_startup_failure_logs
+        systemctl start "$SERVICE_NAME" >/dev/null 2>&1
+        sleep 2
+        if check_status; then
+            success "已无损切回 $branch 最新并启动"
+        else
+            error "启动失败，请查看下方报错或主菜单 [8]："
+            show_startup_failure_logs
+        fi
     fi
 }
 
@@ -3436,11 +3628,7 @@ print_instances_list_cli() {
             else
                 dom_str="${YELLOW}未绑域名${NC}"
             fi
-            if check_status; then
-                st_str="${GREEN}● 运行中${NC}"
-            else
-                st_str="${RED}● 已停止${NC}"
-            fi
+            st_str=$(get_instance_status_badge)
             echo -e "  实例 ${i}${note_str} — ${st_str} | 域名: ${dom_str} | 端口: ${CYAN}${port}${NC} | ${ST_DIR}"
         done
     fi
@@ -3487,7 +3675,7 @@ instance_menu() {
         echo -e "=============================================================="
         echo -e "实例状态一览:"
         echo -e "--------------------------------------------------------------"
-        local i port dom note note_str dom_str
+        local i port dom note note_str dom_str st_str
         for i in $(seq 1 "$MAX_INSTANCES"); do
             load_instance "$i"
             if [ -f "$CONFIG_FILE" ]; then
@@ -3501,11 +3689,8 @@ instance_menu() {
                 else
                     dom_str="${YELLOW}未绑域名${NC}"
                 fi
-                if check_status; then
-                    echo -e "  实例 ${i}${note_str}: ${GREEN}● 运行中${NC} | 域名: ${dom_str} | 端口: ${CYAN}${port}${NC} | $ST_DIR"
-                else
-                    echo -e "  实例 ${i}${note_str}: ${RED}● 已停止${NC} | 域名: ${dom_str} | 端口: ${CYAN}${port}${NC} | $ST_DIR"
-                fi
+                st_str=$(get_instance_status_badge)
+                echo -e "  实例 ${i}${note_str}: ${st_str} | 域名: ${dom_str} | 端口: ${CYAN}${port}${NC} | $ST_DIR"
             else
                 echo -e "  实例 $i: ${YELLOW}— 未安装${NC}"
             fi
@@ -3524,6 +3709,7 @@ instance_menu() {
         echo -e "  3. 删除实例"
         echo -e "  4. 设置/修改实例备注"
         echo -e "  5. 调整最大实例数上限 (当前: ${MAX_INSTANCES}，可设 1~${HARD_MAX_INSTANCES})"
+        echo -e "  6. 快速启动 / 停用封存指定实例"
         echo -e "--------------------------------------------------------------"
         echo -e "  0. 返回主菜单"
         echo -e "=============================================================="
@@ -3661,10 +3847,7 @@ instance_menu() {
                 fi
 
                 # 移除定时任务（重启 + 云备份 + 本地定时备份）
-                local restart_cron="systemctl restart $SERVICE_NAME"
-                if crontab -l >/dev/null 2>&1; then
-                    crontab -l 2>/dev/null | grep -vF "$restart_cron" | crontab - 2>/dev/null
-                fi
+                clean_restart_cron "$sel"
                 clean_cloud_cron "$sel"
                 clean_local_cron "$sel"
 
@@ -3680,7 +3863,7 @@ instance_menu() {
                 fi
 
                 # 移除标记与备注文件
-                rm -f "$LAST_BACKUP_FILE" "$CLOUD_PATH_FILE" "$ACTIVE_REMOTE_FILE" "$LOCAL_RETENTION_FILE" "$NOTE_FILE"
+                rm -f "$LAST_BACKUP_FILE" "$CLOUD_PATH_FILE" "$ACTIVE_REMOTE_FILE" "$LOCAL_RETENTION_FILE" "$NOTE_FILE" "$DISABLED_FLAG_FILE"
 
                 # 询问是否删除本地备份目录
                 if [ -d "$BACKUP_DIR" ]; then
@@ -3777,6 +3960,72 @@ instance_menu() {
                     fi
                 fi
                 ;;
+            6)
+                detect_instances
+                if [ ${#INSTALLED_INSTANCES[@]} -eq 0 ]; then
+                    warn "当前没有已安装的实例"
+                    read -p "按回车继续..."; continue
+                fi
+                echo -e "已安装实例:"
+                for i in "${INSTALLED_INSTANCES[@]}"; do
+                    load_instance "$i"
+                    port=$(get_st_port)
+                    dom=$(get_instance_domain)
+                    note=$(get_instance_note)
+                    st_str=$(get_instance_status_badge)
+                    note_str=""
+                    [ -n "$note" ] && note_str=" ${YELLOW}[${note}]${NC}"
+                    echo -e "  $i. 实例 ${i}${note_str} — ${st_str} | 域名: ${dom:-未绑域名} | 端口: $port"
+                done
+                load_instance "$saved_instance"
+                local tog_sel=""
+                read -p "选择要操作的实例编号 [输入 0 或直接回车取消]: " tog_sel
+                if [ -z "$tog_sel" ] || [ "$tog_sel" == "0" ]; then
+                    info "已取消"
+                    read -p "按回车继续..."; continue
+                fi
+                [[ "$tog_sel" =~ ^[0-9]+$ ]] && tog_sel=$((10#$tog_sel))
+                local valid_t=0
+                for i in "${INSTALLED_INSTANCES[@]}"; do
+                    [ "$tog_sel" == "$i" ] && { valid_t=1; break; }
+                done
+                if [ $valid_t -eq 0 ]; then
+                    error "无效的实例编号"
+                    read -p "按回车继续..."; continue
+                fi
+                load_instance "$tog_sel"
+                if check_status; then
+                    local cf_stop=""
+                    read -p "确认停用实例 ${tog_sel}（停止运行并禁用开机自启）? [Y/n] (默认 Y): " cf_stop
+                    if [[ ! "$cf_stop" =~ ^[nN]$ ]]; then
+                        stop_current_instance
+                    else
+                        info "已取消"
+                    fi
+                elif ! is_autostart_disabled; then
+                    echo -e "实例 ${tog_sel} 当前未运行，但开机自启仍处于开启状态："
+                    echo -e "  1. 彻底停用封存（禁用开机自启 + 可选暂停定时备份）"
+                    echo -e "  2. 立即启动该实例"
+                    echo -e "  0. 取消"
+                    local sub_act=""
+                    read -p "请选择 [默认 1]: " sub_act
+                    sub_act="${sub_act:-1}"
+                    case "$sub_act" in
+                        1) stop_current_instance ;;
+                        2) start_current_instance ;;
+                        *) info "已取消" ;;
+                    esac
+                else
+                    local cf_start=""
+                    read -p "实例 ${tog_sel} 当前处于已停用状态，确认重新启动并恢复开机自启? [Y/n] (默认 Y): " cf_start
+                    if [[ ! "$cf_start" =~ ^[nN]$ ]]; then
+                        start_current_instance
+                    else
+                        info "已取消"
+                    fi
+                fi
+                load_instance "$saved_instance"
+                ;;
             0) return ;;
         esac
         read -p "按回车继续..."
@@ -3807,11 +4056,7 @@ instance_selector() {
             else
                 dom_str="${YELLOW}未绑域名${NC}"
             fi
-            if check_status; then
-                st_str="${GREEN}● 运行中${NC}"
-            else
-                st_str="${RED}● 已停止${NC}"
-            fi
+            st_str=$(get_instance_status_badge)
             echo -e "  [$i] 实例 ${i}${note_str} — ${st_str} | 域名: ${dom_str} | 端口: ${CYAN}${port}${NC}"
         done
         echo -e "--------------------------------------------------------------"
@@ -3931,6 +4176,7 @@ if [ $# -gt 0 ]; then
         exit 1
     fi
     setup_command
+    upgrade_legacy_restart_crons
     check_legacy_instance1
     load_instance "$req_inst"
     if [ ! -f "$CONFIG_FILE" ]; then
@@ -3944,6 +4190,7 @@ if [ $# -gt 0 ]; then
     fi
 else
     setup_command
+    upgrade_legacy_restart_crons
     check_legacy_instance1
     load_max_instances
     detect_instances
@@ -3972,9 +4219,17 @@ while true; do
 
     if check_status; then
         PID=$(get_pid)
-        STATUS_TEXT="${GREEN}● 运行中${NC} (PID: $PID)"
+        if is_autostart_disabled; then
+            STATUS_TEXT="${GREEN}● 运行中${NC} (PID: $PID | ${YELLOW}未开开机自启，选 [1] 可补开${NC})"
+        else
+            STATUS_TEXT="${GREEN}● 运行中${NC} (PID: $PID)"
+        fi
     else
-        STATUS_TEXT="${RED}● 已停止${NC}"
+        if is_autostart_disabled; then
+            STATUS_TEXT="${YELLOW}● 已停用 (已禁开机自启，定时重启不唤醒)${NC}"
+        else
+            STATUS_TEXT="${RED}● 已停止${NC} ${YELLOW}(开机自启仍开启，如需彻底停用请选 [2])${NC}"
+        fi
     fi
 
     st_port=$(get_st_port)
@@ -3992,7 +4247,7 @@ while true; do
     echo -e "当前状态: $STATUS_TEXT"
     echo -e "--------------------------------------------------------------"
     echo -e "  1. 启动酒馆"
-    echo -e "  2. 停止酒馆"
+    echo -e "  2. 停止酒馆 (停用并禁自启)"
     echo -e "  3. 重启服务"
     echo -e "  4. 升级更新"
     echo -e "--------------------------------------------------------------"
@@ -4005,7 +4260,7 @@ while true; do
     echo -e " 10. 定时重启配置"
     echo -e " 11. 版本回退/切换分支"
     echo -e " 12. 域名反代配置"
-    echo -e " 13. 多实例管理 (槽位/切换/备注)"
+    echo -e " 13. 多实例管理 (槽位/切换/备注/启停)"
     echo -e "  u. 在线更新脚本 (stx)"
     echo -e "  0. 退出脚本"
     echo -e "=============================================================="
@@ -4014,31 +4269,28 @@ while true; do
 
     case $choice in
         1)
-            if ! check_status; then
-                systemctl start "$SERVICE_NAME"
-                sleep 2
-                if check_status; then
-                    success "启动成功"
-                else
-                    error "启动失败，请查看下方报错或主菜单 [8]："
-                    show_startup_failure_logs
-                fi
-            else
-                warn "已在运行"
-            fi
+            start_current_instance
             read -p "按回车继续..." ;;
-        2) systemctl stop "$SERVICE_NAME"; success "已停止"; read -p "按回车继续..." ;;
+        2)
+            stop_current_instance
+            read -p "按回车继续..." ;;
         3)
+            systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
+            rm -f "$DISABLED_FLAG_FILE"
             systemctl restart "$SERVICE_NAME"
             sleep 1
             if check_status; then
-                success "已重启"
+                success "已重启（开机自启处于开启状态）"
             else
                 error "重启后服务未正常运行，请查看下方报错或主菜单 [8]："
                 show_startup_failure_logs
             fi
             read -p "按回车继续..." ;;
         4)
+            was_disabled_before_up=0
+            if ! check_status && is_autostart_disabled; then
+                was_disabled_before_up=1
+            fi
             create_backup_auto
             systemctl stop "$SERVICE_NAME"
             echo -e "${BLUE}>>> 正在检查环境更新...${NC}"
@@ -4101,21 +4353,29 @@ while true; do
                 fi
             fi
 
-            systemctl start "$SERVICE_NAME"
-            sleep 2
-            if [ $upgrade_failed -eq 0 ]; then
-                if check_status; then
-                    success "更新完成"
+            if [ $was_disabled_before_up -eq 1 ]; then
+                if [ $upgrade_failed -eq 0 ]; then
+                    success "代码更新完成（当前实例处于已停用状态，保持不启动；如需启动请选主菜单 [1]）"
                 else
-                    error "代码更新成功但服务启动失败，请查看下方报错或主菜单 [8]："
-                    show_startup_failure_logs
+                    warn "更新未完成（当前实例保持已停用状态）"
                 fi
             else
-                if check_status; then
-                    warn "更新未完成，已恢复原服务运行"
+                systemctl start "$SERVICE_NAME"
+                sleep 2
+                if [ $upgrade_failed -eq 0 ]; then
+                    if check_status; then
+                        success "更新完成"
+                    else
+                        error "代码更新成功但服务启动失败，请查看下方报错或主菜单 [8]："
+                        show_startup_failure_logs
+                    fi
                 else
-                    error "更新未完成且服务启动失败，请查看下方报错或主菜单 [8]："
-                    show_startup_failure_logs
+                    if check_status; then
+                        warn "更新未完成，已恢复原服务运行"
+                    else
+                        error "更新未完成且服务启动失败，请查看下方报错或主菜单 [8]："
+                        show_startup_failure_logs
+                    fi
                 fi
             fi
             read -p "按回车继续..."
@@ -4129,11 +4389,25 @@ while true; do
             elif conflict_reason=$(check_port_conflict "$p"); then
                 error "端口 $p 不可用（${conflict_reason}），请换一个"
             else
+                was_active_port=0
+                check_status && was_active_port=1
                 old_port=$(get_st_port)
                 update_config_port "$p"
-                systemctl restart "$SERVICE_NAME"
+                if [ $was_active_port -eq 1 ]; then
+                    systemctl restart "$SERVICE_NAME"
+                    sleep 1
+                fi
                 sync_caddy_port "$old_port" "$p"
-                success "端口已修改为 $p"
+                if [ $was_active_port -eq 1 ]; then
+                    if check_status; then
+                        success "端口已修改为 $p"
+                    else
+                        error "端口已修改为 $p，但服务重启失败，请检查下方报错："
+                        show_startup_failure_logs
+                    fi
+                else
+                    success "端口已修改为 $p（当前实例未运行，保持停止状态，下次启动时生效）"
+                fi
             fi
             read -p "按回车继续..." ;;
         6)
@@ -4148,8 +4422,12 @@ while true; do
                     [ -z "$p" ] && warn "密码不能为空"
                 done
                 update_config_auth "$u" "$p"
-                systemctl restart "$SERVICE_NAME"
-                success "账号密码已修改（已确保开启 Basic Auth 认证）"
+                if check_status; then
+                    systemctl restart "$SERVICE_NAME"
+                    success "账号密码已修改（已确保开启 Basic Auth 认证）"
+                else
+                    success "账号密码已修改（当前实例未运行，保持停止状态，下次启动时生效）"
+                fi
             fi
             read -p "按回车继续..." ;;
         7)
