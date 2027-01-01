@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # =================================================================
-# SillyTavern 管理脚本 (stx) - v3.11 多实例版
+# SillyTavern 管理脚本 (stx) - v3.11.1 多实例版
 # =================================================================
 # 支持在同一台服务器上运行多个独立的 SillyTavern 实例（上限可自选 1~20，默认 5）
 # 用法:
@@ -16,6 +16,11 @@
 # 与单实例版的 st 命令相互独立，可在同一台机器共存
 # 路径布局: 实例 N -> /root/SillyTavern_N (stN.service, /root/stN_backups, 建议端口 8001 起排)
 #           /root/SillyTavern 由单实例 st 版专用，本脚本不使用
+# =================================================================
+# v3.11.1 变更:
+#   - 优化: 停用封存与解封启动的备份闭环——停用实例并选择暂停每日定时备份时，自动记录原备份模式
+#     与北京时间（.stN_paused_backup）；日后重新启动/解封实例时自动提示一键恢复原定时备份任务，
+#     并在备份管理菜单直观标注「已暂停」状态
 # =================================================================
 # v3.11 变更:
 #   - 新增: 停用封存防自启机制——[2. 停止酒馆] 同步禁用 systemd 开机自启并可选一键暂停该实例的
@@ -95,7 +100,7 @@
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # --- 常量 ---
-STX_VERSION="v3.11"
+STX_VERSION="v3.11.1"
 DEFAULT_MAX_INSTANCES=5
 HARD_MAX_INSTANCES=20
 MAX_INSTANCES=$DEFAULT_MAX_INSTANCES
@@ -206,6 +211,7 @@ load_instance() {
     LOCAL_RETENTION_FILE="/root/.st${id}_local_keep_days"
     NOTE_FILE="/root/.st${id}_note"
     DISABLED_FLAG_FILE="/root/.st${id}_disabled"
+    PAUSED_BACKUP_FILE="/root/.st${id}_paused_backup"
     CLOUD_PATH="SillyTavern_${id}_Backups"
     CONFIG_FILE="$ST_DIR/config.yaml"
     # 加载用户自定义的云端文件夹名（若存在，自动剥离首尾空白与斜杠）
@@ -271,6 +277,7 @@ migrate_legacy_instance1() {
     [ -f /root/.st_local_keep_days ] && mv /root/.st_local_keep_days /root/.st1_local_keep_days
     [ -f /root/.st_note ]            && mv /root/.st_note /root/.st1_note
     [ -f /root/.st_disabled ]        && mv /root/.st_disabled /root/.st1_disabled
+    [ -f /root/.st_paused_backup ]   && mv /root/.st_paused_backup /root/.st1_paused_backup
     [ -f /etc/caddy/.st_domain ]     && mv /etc/caddy/.st_domain /etc/caddy/.st1_domain
 
     # 迁移 rclone remote: st-gdrive -> st1-gdrive, st-onedrive -> st1-onedrive
@@ -818,6 +825,123 @@ upgrade_legacy_restart_crons() {
     ' | crontab - 2>/dev/null
 }
 
+get_paused_backup_time() {
+    local target_mode="$1"
+    local pfile="${PAUSED_BACKUP_FILE:-/root/.st${CURRENT_INSTANCE}_paused_backup}"
+    [ -r "$pfile" ] || return 0
+    local p_mode p_bh p_min
+    while read -r p_mode p_bh p_min _; do
+        [ "$p_mode" == "$target_mode" ] || continue
+        if [[ "$p_bh" =~ ^[0-9]+$ ]] && [[ "$p_min" =~ ^[0-9]+$ ]] && \
+           [ "$((10#$p_bh))" -le 23 ] && [ "$((10#$p_min))" -le 59 ]; then
+            printf '%d:%02d' "$((10#$p_bh))" "$((10#$p_min))"
+            return 0
+        fi
+    done < "$pfile"
+}
+
+clear_paused_backup_mode() {
+    local target_mode="${1:-all}"
+    local pfile="${PAUSED_BACKUP_FILE:-/root/.st${CURRENT_INSTANCE}_paused_backup}"
+    [ -f "$pfile" ] || return 0
+    if [ "$target_mode" == "all" ]; then
+        rm -f "$pfile"
+        return 0
+    fi
+    local kept="" line p_mode
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        p_mode="${line%% *}"
+        [ "$p_mode" == "$target_mode" ] && continue
+        kept+="${line}"$'\n'
+    done < "$pfile"
+    if [ -n "$kept" ]; then
+        printf '%s' "$kept" > "$pfile"
+    else
+        rm -f "$pfile"
+    fi
+}
+
+prompt_restore_paused_backup() {
+    local pfile="${PAUSED_BACKUP_FILE:-/root/.st${CURRENT_INSTANCE}_paused_backup}"
+    [ -s "$pfile" ] || { rm -f "$pfile" 2>/dev/null; return 0; }
+
+    local -a pend_modes=() pend_bhs=() pend_mins=()
+    local desc_list="" p_mode p_bh p_min t_disp
+    while read -r p_mode p_bh p_min _; do
+        [[ "$p_mode" == "local" || "$p_mode" == "cloud" ]] || continue
+        [[ "$p_bh" =~ ^[0-9]+$ && "$p_min" =~ ^[0-9]+$ ]] || continue
+        p_bh=$((10#$p_bh))
+        p_min=$((10#$p_min))
+        [ "$p_bh" -le 23 ] && [ "$p_min" -le 59 ] || continue
+
+        if [ "$p_mode" == "local" ] && [ -n "$(get_local_cron_line "$CURRENT_INSTANCE")" ]; then
+            continue
+        fi
+        if [ "$p_mode" == "cloud" ] && [ -n "$(get_cloud_cron_line "$CURRENT_INSTANCE")" ]; then
+            continue
+        fi
+
+        pend_modes+=("$p_mode")
+        pend_bhs+=("$p_bh")
+        pend_mins+=("$p_min")
+        t_disp=$(printf '%d:%02d' "$p_bh" "$p_min")
+        [ -n "$desc_list" ] && desc_list="${desc_list} + "
+        if [ "$p_mode" == "local" ]; then
+            desc_list="${desc_list}本地定时备份 (每天 ${t_disp} 北京时间，保留 $(get_local_keep_days) 天)"
+        else
+            desc_list="${desc_list}云端定时备份 (每天 ${t_disp} 北京时间)"
+        fi
+    done < "$pfile"
+
+    if [ ${#pend_modes[@]} -eq 0 ]; then
+        rm -f "$pfile"
+        return 0
+    fi
+
+    echo -e "${CYAN}检测到停用前曾暂停本实例的每日定时备份：${desc_list}${NC}"
+    local res_ans=""
+    read -p "是否同步恢复上述每日定时备份? [Y/n] (默认 Y): " res_ans
+    if [[ "$res_ans" =~ ^[nN]$ ]]; then
+        rm -f "$pfile"
+        info "未恢复定时备份（后续如需开启可随时前往主菜单 [9. 数据备份与恢复] 设置）"
+        return 0
+    fi
+
+    command -v crontab &>/dev/null || check_dependencies
+    local idx m bh mn h_loc t_str
+    for ((idx=0; idx<${#pend_modes[@]}; idx++)); do
+        m="${pend_modes[$idx]}"
+        bh="${pend_bhs[$idx]}"
+        mn="${pend_mins[$idx]}"
+        h_loc=$(bj_to_local_hour "$bh")
+        t_str=$(printf '%d:%02d' "$bh" "$mn")
+        if [ "$m" == "local" ]; then
+            clean_local_cron "$CURRENT_INSTANCE"
+            (crontab -l 2>/dev/null; echo "$mn $h_loc * * * $ST_BIN --local-backup $CURRENT_INSTANCE") | crontab -
+            success "已恢复实例 $CURRENT_INSTANCE 本地定时备份：每天 ${t_str} (北京时间)，保留 $(get_local_keep_days) 天"
+        elif [ "$m" == "cloud" ]; then
+            if [ -n "$(get_rclone_remote)" ]; then
+                clean_cloud_cron "$CURRENT_INSTANCE"
+                (crontab -l 2>/dev/null; echo "$mn $h_loc * * * $ST_BIN --cloud-backup $CURRENT_INSTANCE") | crontab -
+                success "已恢复实例 $CURRENT_INSTANCE 云端定时备份：每天 ${t_str} (北京时间)"
+            else
+                warn "实例 $CURRENT_INSTANCE 当前无可用云盘配置，无法直接恢复云端上传"
+                local fb_ans=""
+                read -p "是否改为恢复为「纯本地定时备份」(每天 ${t_str} 北京时间，保留 $(get_local_keep_days) 天)? [Y/n] (默认 Y): " fb_ans
+                if [[ ! "$fb_ans" =~ ^[nN]$ ]]; then
+                    clean_local_cron "$CURRENT_INSTANCE"
+                    (crontab -l 2>/dev/null; echo "$mn $h_loc * * * $ST_BIN --local-backup $CURRENT_INSTANCE") | crontab -
+                    adopt_local_cloud_backups 0
+                    success "已改为恢复纯本地定时备份：每天 ${t_str} (北京时间)"
+                fi
+            fi
+        fi
+    done
+    rm -f "$pfile"
+    return 0
+}
+
 start_current_instance() {
     if ! check_status; then
         systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
@@ -826,6 +950,7 @@ start_current_instance() {
         sleep 2
         if check_status; then
             success "实例 $CURRENT_INSTANCE 启动成功（已开启开机自启）"
+            prompt_restore_paused_backup
             return 0
         else
             error "启动失败，请查看下方报错或主菜单 [8]："
@@ -840,6 +965,7 @@ start_current_instance() {
         else
             warn "实例 $CURRENT_INSTANCE 已在运行"
         fi
+        prompt_restore_paused_backup
         return 0
     fi
 }
@@ -863,14 +989,28 @@ stop_current_instance() {
         fi
         echo -e "${YELLOW}检测到本实例开启了每日定时备份：${stop_sched_desc}${NC}"
         local pause_bk=""
-        read -p "停用期间是否一并暂停/关闭每日定时备份（已有备份文件保留不删）? [y/N] (默认 N 保留): " pause_bk
+        read -p "停用期间是否一并暂停每日定时备份（下次启动时提示恢复，已有备份保留不删）? [y/N] (默认 N 保留): " pause_bk
         if [[ "$pause_bk" =~ ^[yY]$ ]]; then
+            local tmp_paused="" p_bh p_min
+            if [ -n "$stop_lc" ]; then
+                p_bh=$(cron_line_to_bj_hour "$stop_lc")
+                p_min=$(cron_line_to_minute "$stop_lc")
+                tmp_paused+="local ${p_bh} ${p_min}"$'\n'
+            fi
+            if [ -n "$stop_cc" ]; then
+                p_bh=$(cron_line_to_bj_hour "$stop_cc")
+                p_min=$(cron_line_to_minute "$stop_cc")
+                tmp_paused+="cloud ${p_bh} ${p_min}"$'\n'
+            fi
+            printf '%s' "$tmp_paused" > "$PAUSED_BACKUP_FILE"
             [ -n "$stop_lc" ] && clean_local_cron "$CURRENT_INSTANCE"
             [ -n "$stop_cc" ] && clean_cloud_cron "$CURRENT_INSTANCE"
-            success "已关闭实例 $CURRENT_INSTANCE 的每日定时备份（历史备份包均完整保留）"
+            success "已暂停实例 $CURRENT_INSTANCE 的每日定时备份（下次启动时将提示一键恢复，历史备份包均完整保留）"
         else
             info "已保留每日定时备份任务"
         fi
+    elif [ -s "$PAUSED_BACKUP_FILE" ]; then
+        info "本实例的每日定时备份处于已暂停状态（重新启动实例时将提示一键恢复）"
     fi
 }
 
@@ -1541,6 +1681,7 @@ install_st() {
     sleep 2
     if check_status; then
         success "实例 $CURRENT_INSTANCE 安装完成 (端口 $custom_port)"
+        prompt_restore_paused_backup
     else
         error "安装完成但服务未能启动，请查看下方报错或主菜单 [8]："
         show_startup_failure_logs
@@ -1968,7 +2109,13 @@ local_backup_menu() {
             lt_bj_disp=$(cron_line_to_bj_time "$local_cron_line")
             echo -e "本地定时: ${GREEN}● 已启用 — 每天 ${lt_bj_disp} (北京时间) 自动打包${NC}"
         else
-            echo -e "本地定时: ${RED}✗ 未启用${NC}"
+            local lp_paused_disp=""
+            lp_paused_disp=$(get_paused_backup_time "local")
+            if [ -n "$lp_paused_disp" ]; then
+                echo -e "本地定时: ${YELLOW}⏸ 已随停用暂停 — 原设每天 ${lp_paused_disp} (北京时间)，启动实例时将提示恢复${NC}"
+            else
+                echo -e "本地定时: ${RED}✗ 未启用${NC}"
+            fi
         fi
 
         if [ -n "$cloud_cron_line" ]; then
@@ -2014,6 +2161,7 @@ local_backup_menu() {
                         local_cron_cmd="$ST_BIN --local-backup $CURRENT_INSTANCE"
                         clean_local_cron "$CURRENT_INSTANCE"
                         (crontab -l 2>/dev/null; echo "0 $h_local * * * $local_cron_cmd") | crontab -
+                        clear_paused_backup_mode "all"
                         success "已设置: 每天 ${h}:00 (北京时间) 自动本地备份（保留最近 $(get_local_keep_days) 天）"
                         if [ -n "$(get_cloud_cron_line "$CURRENT_INSTANCE")" ]; then
                             local sw_ans=""
@@ -2049,9 +2197,15 @@ local_backup_menu() {
                 ;;
             3)
                 if [ -z "$(get_local_cron_line "$CURRENT_INSTANCE")" ]; then
-                    warn "当前实例未启用本地定时备份"
+                    if [ -n "$(get_paused_backup_time "local")" ]; then
+                        clear_paused_backup_mode "local"
+                        success "已清除暂停中的本地定时备份计划（已有本地备份文件不会删除）"
+                    else
+                        warn "当前实例未启用本地定时备份"
+                    fi
                 else
                     clean_local_cron "$CURRENT_INSTANCE"
+                    clear_paused_backup_mode "local"
                     success "已关闭本地定时备份（已有本地备份文件不会删除）"
                 fi
                 ;;
@@ -2098,6 +2252,7 @@ local_backup_menu() {
                         clean_cloud_cron "$CURRENT_INSTANCE"
                         clean_local_cron "$CURRENT_INSTANCE"
                         (crontab -l 2>/dev/null; echo "$cc_min $target_h_local * * * $ST_BIN --local-backup $CURRENT_INSTANCE") | crontab -
+                        clear_paused_backup_mode "all"
                         adopt_local_cloud_backups 0
                         success "已切换为纯本地定时备份：每天 ${cc_bj_disp} (北京时间)，保留最近 ${keep_days} 天"
                     fi
@@ -2202,6 +2357,7 @@ local_backup_menu() {
                                     clean_cloud_cron "$tid"
                                     clean_local_cron "$tid"
                                     (crontab -l 2>/dev/null; echo "$th_min $th_loc * * * $ST_BIN --local-backup $tid") | crontab -
+                                    clear_paused_backup_mode "all"
                                     adopt_local_cloud_backups 0
                                     success "实例 ${tid} 已转为纯本地定时备份（每天 ${th_disp} 北京时间，保留 $(get_local_keep_days) 天）"
                                 done
@@ -2549,9 +2705,18 @@ cloud_menu() {
                 echo -e "${RED}  请进入 [2. 配置云盘] 完成配置，或 [6. 定时自动上传] 关闭任务${NC}"
             fi
         else
-            echo -e "定时上传: ${RED}未启用${NC}"
+            local cp_paused_disp="" lp_paused_in_c=""
+            cp_paused_disp=$(get_paused_backup_time "cloud")
+            lp_paused_in_c=$(get_paused_backup_time "local")
+            if [ -n "$cp_paused_disp" ]; then
+                echo -e "定时上传: ${YELLOW}⏸ 已随停用暂停 — 原设每天 ${cp_paused_disp} (北京时间)，启动实例时将提示恢复${NC}"
+            else
+                echo -e "定时上传: ${RED}未启用${NC}"
+            fi
             if [ -n "$local_only_line" ]; then
                 echo -e "本地定时: ${CYAN}● 当前已启用纯本地定时备份 (每天 $(cron_line_to_bj_time "$local_only_line") 北京时间，保留 $(get_local_keep_days) 天)${NC}"
+            elif [ -n "$lp_paused_in_c" ]; then
+                echo -e "本地定时: ${YELLOW}⏸ 纯本地定时备份已随停用暂停 (原设每天 ${lp_paused_in_c} 北京时间，保留 $(get_local_keep_days) 天)${NC}"
             fi
         fi
 
@@ -2829,6 +2994,7 @@ cloud_menu() {
                                h_local=$(bj_to_local_hour "$h")
                                clean_cloud_cron "$CURRENT_INSTANCE"
                                (crontab -l 2>/dev/null; echo "0 $h_local * * * $cloud_cron_cmd") | crontab -
+                               clear_paused_backup_mode "all"
                                success "已设置: 每天 ${h}:00 (北京时间) 自动备份上传"
                                if [ -n "$(get_local_cron_line "$CURRENT_INSTANCE")" ]; then
                                    local close_lb=""
@@ -2851,18 +3017,29 @@ cloud_menu() {
                                fi
                            else error "无效输入"; fi ;;
                         2) clean_cloud_cron "$CURRENT_INSTANCE"
+                           clear_paused_backup_mode "cloud"
                            success "已关闭自动上传" ;;
                     esac
                 else
-                    echo -e "当前状态: ${RED}未启用${NC}"
-                    read -p "每天上传小时 (0-23, 北京时间, 直接回车取消): " h
-                    if [ -n "$h" ]; then
+                    local paused_ct=""
+                    paused_ct=$(get_paused_backup_time "cloud")
+                    if [ -n "$paused_ct" ]; then
+                        echo -e "当前状态: ${YELLOW}⏸ 已随停用暂停 (原设每天 ${paused_ct} 北京时间，启动实例时将提示恢复)${NC}"
+                    else
+                        echo -e "当前状态: ${RED}未启用${NC}"
+                    fi
+                    read -p "每天上传小时 (0-23, 北京时间, 直接回车取消${paused_ct:+；输入 - 清除暂停计划}): " h
+                    if [ "$h" == "-" ] && [ -n "$paused_ct" ]; then
+                        clear_paused_backup_mode "cloud"
+                        success "已清除暂停中的云端定时上传计划"
+                    elif [ -n "$h" ]; then
                         if [[ "$h" =~ ^[0-9]+$ ]]; then h=$((10#$h)); fi
                         if [[ "$h" =~ ^[0-9]+$ ]] && [ "$h" -ge 0 ] && [ "$h" -le 23 ]; then
                             local h_local
                             h_local=$(bj_to_local_hour "$h")
                             clean_cloud_cron "$CURRENT_INSTANCE"
                             (crontab -l 2>/dev/null; echo "0 $h_local * * * $cloud_cron_cmd") | crontab -
+                            clear_paused_backup_mode "all"
                             success "已设置: 每天 ${h}:00 (北京时间) 自动备份上传"
                             if [ -n "$(get_local_cron_line "$CURRENT_INSTANCE")" ]; then
                                 local close_lb=""
@@ -2923,6 +3100,7 @@ cloud_menu() {
                             fi
                             if [ -z "$(list_rclone_remotes)" ]; then
                                 clean_cloud_cron "$CURRENT_INSTANCE"
+                                clear_paused_backup_mode "cloud"
                                 info "本实例已无任何云盘配置，已同步关闭定时自动上传"
                             fi
                             success "云盘配置已删除: $target_remote"
@@ -3033,14 +3211,18 @@ data_menu() {
                 ((++i))
             done
         fi
-        local dm_keep dm_lc dm_cc dm_local_badge dm_cloud_badge=""
+        local dm_keep dm_lc dm_cc dm_lp dm_cp dm_local_badge dm_cloud_badge=""
         dm_keep=$(get_local_keep_days)
         dm_lc=$(get_local_cron_line "$CURRENT_INSTANCE")
         dm_cc=$(get_cloud_cron_line "$CURRENT_INSTANCE")
+        dm_lp=$(get_paused_backup_time "local")
+        dm_cp=$(get_paused_backup_time "cloud")
         if [ -n "$dm_lc" ]; then
             local dm_lh
             dm_lh=$(cron_line_to_bj_time "$dm_lc")
             dm_local_badge="${GREEN}[已开启: 每天 ${dm_lh} | 保留 ${dm_keep} 天]${NC}"
+        elif [ -n "$dm_lp" ]; then
+            dm_local_badge="${YELLOW}[已暂停: 每天 ${dm_lp} | 保留 ${dm_keep} 天]${NC}"
         else
             dm_local_badge="${YELLOW}[未启用 | 保留 ${dm_keep} 天]${NC}"
         fi
@@ -3048,6 +3230,8 @@ data_menu() {
             local dm_ch
             dm_ch=$(cron_line_to_bj_time "$dm_cc")
             dm_cloud_badge=" ${GREEN}[定时上传: 每天 ${dm_ch}]${NC}"
+        elif [ -n "$dm_cp" ]; then
+            dm_cloud_badge=" ${YELLOW}[已暂停: 每天 ${dm_cp}]${NC}"
         fi
         echo -e "  0. 返回主菜单"
         echo -e "--------------------------------------------------------------"
@@ -3863,7 +4047,7 @@ instance_menu() {
                 fi
 
                 # 移除标记与备注文件
-                rm -f "$LAST_BACKUP_FILE" "$CLOUD_PATH_FILE" "$ACTIVE_REMOTE_FILE" "$LOCAL_RETENTION_FILE" "$NOTE_FILE" "$DISABLED_FLAG_FILE"
+                rm -f "$LAST_BACKUP_FILE" "$CLOUD_PATH_FILE" "$ACTIVE_REMOTE_FILE" "$LOCAL_RETENTION_FILE" "$NOTE_FILE" "$DISABLED_FLAG_FILE" "$PAUSED_BACKUP_FILE"
 
                 # 询问是否删除本地备份目录
                 if [ -d "$BACKUP_DIR" ]; then
@@ -4281,6 +4465,7 @@ while true; do
             sleep 1
             if check_status; then
                 success "已重启（开机自启处于开启状态）"
+                prompt_restore_paused_backup
             else
                 error "重启后服务未正常运行，请查看下方报错或主菜单 [8]："
                 show_startup_failure_logs
