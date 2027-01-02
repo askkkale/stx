@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # =================================================================
-# SillyTavern 管理脚本 (stx) - v3.12 多实例版
+# SillyTavern 管理脚本 (stx) - v3.2.0 多实例版
 # =================================================================
 # 支持在同一台服务器上运行多个独立的 SillyTavern 实例（上限可自选 1~20，默认 5）
 # 用法:
@@ -16,6 +16,15 @@
 # 与单实例版的 st 命令相互独立，可在同一台机器共存
 # 路径布局: 实例 N -> /root/SillyTavern_N (stN.service, /root/stN_backups, 建议端口 8001 起排)
 #           /root/SillyTavern 由单实例 st 版专用，本脚本不使用
+# =================================================================
+# v3.2.0 变更:
+#   - 升级: 云盘授权改为「按机器一次授权，整机实例共享」(stx-gdrive / stx-onedrive)——同一台机器只需
+#     认证一次网盘，本机所有已有及后续新建实例均可直接共用（各实例继续保持独立的 st/子目录 路径、定时
+#     开关与本地保留天数）；同时兼容保留单实例独立绑盘选项 (stN-*)
+#   - 新增: 支持一键将本机任意已有实例的云盘配置提拔为「整机共享云盘」（直接克隆本地 rclone.conf 配置
+#     块并可选一键归拢全机实例，免重新打开浏览器授权）
+#   - 优化: 自动云备份新增整机级 flock 文件排队锁，多实例同时间点触发定时上传时自动串行排队执行，防止
+#     并发刷新令牌冲突或同时打包占满带宽；删除单实例时自动保护整机共享云盘配置不误删
 # =================================================================
 # v3.12 变更:
 #   - 升级: 云端留档改为「云盘全量保留 + 本地自选天数」——网盘端全量永久保留所有历史备份（不再自动
@@ -112,11 +121,12 @@
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # --- 常量 ---
-STX_VERSION="v3.12"
+STX_VERSION="v3.2.0"
 DEFAULT_MAX_INSTANCES=5
 HARD_MAX_INSTANCES=20
 MAX_INSTANCES=$DEFAULT_MAX_INSTANCES
 MAX_INSTANCES_FILE="/root/.stx_max_instances"
+SHARED_ACTIVE_REMOTE_FILE="/root/.stx_active_remote"
 DEFAULT_LOCAL_KEEP_DAYS=7
 MAX_LOCAL_KEEP_DAYS=365
 STX_RAW_URL="${STX_UPDATE_URL:-https://raw.githubusercontent.com/askkkale/stx/main/stx.sh}"
@@ -2448,32 +2458,346 @@ log_cloud_backup() {
     fi
 }
 
-# 列出本实例所有已配置的云盘 remote (stN-gdrive / stN-onedrive)
-list_rclone_remotes() {
-    command -v rclone &> /dev/null || return
-    local prefix="st${CURRENT_INSTANCE}"
-    rclone listremotes 2>/dev/null | grep -E "^${prefix}-(gdrive|onedrive):$" | sed 's/:$//'
+# 获取 rclone 配置文件路径
+get_rclone_config_path() {
+    local rconf="${RCLONE_CONFIG:-}"
+    if [ -z "$rconf" ] && command -v rclone &> /dev/null; then
+        rconf=$(rclone config file 2>/dev/null | awk 'NF{line=$0} END{print line}')
+    fi
+    if [ -z "$rconf" ] || [[ "$rconf" != /* ]]; then
+        rconf="/root/.config/rclone/rclone.conf"
+    fi
+    printf '%s' "$rconf"
 }
 
-# 获取本实例当前活跃云盘 remote（优先级：活跃标记文件 > gdrive > onedrive）
+# 格式化云盘 remote 显示标签（区分整机共享与单实例独立配置）
+format_remote_label() {
+    local r="$1"
+    case "$r" in
+        stx-gdrive)   printf 'Google Drive [整机共享]' ;;
+        stx-onedrive) printf 'OneDrive [整机共享]' ;;
+        st*-gdrive)
+            local n="${r#st}"; n="${n%-gdrive}"
+            printf 'Google Drive [实例%s独立]' "$n"
+            ;;
+        st*-onedrive)
+            local n="${r#st}"; n="${n%-onedrive}"
+            printf 'OneDrive [实例%s独立]' "$n"
+            ;;
+        *) printf '%s' "$r" ;;
+    esac
+}
+
+# 列出指定实例（默认当前实例）所有可用的云盘 remote（含整机共享 stx-* 与本实例独立 stN-*）
+list_rclone_remotes() {
+    command -v rclone &> /dev/null || return
+    local inst="${1:-$CURRENT_INSTANCE}"
+    local prefix="st${inst}"
+    local all cand
+    all=$(rclone listremotes 2>/dev/null)
+    [ -z "$all" ] && return
+    for cand in "stx-gdrive" "stx-onedrive" "${prefix}-gdrive" "${prefix}-onedrive"; do
+        if echo "$all" | grep -qx "${cand}:"; then
+            echo "$cand"
+        fi
+    done
+}
+
+# 列出本机所有实例独立配置的云盘 remote (st1-gdrive, st2-onedrive ...)
+list_all_instance_dedicated_remotes() {
+    command -v rclone &> /dev/null || return
+    rclone listremotes 2>/dev/null | grep -E '^st[0-9]+-(gdrive|onedrive):$' | sed 's/:$//' | sort -V
+}
+
+# 获取指定实例（默认当前实例）的当前活跃云盘 remote
+# 优先级：实例活跃标记文件 > 实例独立配置 (stN-*) > 整机共享活跃标记 > 整机共享配置 (stx-*)
 get_rclone_remote() {
     command -v rclone &> /dev/null || return
-    local prefix="st${CURRENT_INSTANCE}"
+    local inst="${1:-$CURRENT_INSTANCE}"
+    local prefix="st${inst}"
+    local act_file="/root/.st${inst}_active_remote"
     local all
     all=$(rclone listremotes 2>/dev/null)
-    if [ -f "$ACTIVE_REMOTE_FILE" ]; then
+    [ -z "$all" ] && return
+
+    if [ -f "$act_file" ]; then
         local active
-        active=$(cat "$ACTIVE_REMOTE_FILE")
-        if [[ "$active" =~ ^${prefix}-(gdrive|onedrive)$ ]] && echo "$all" | grep -qx "${active}:"; then
+        active=$(tr -d '[:space:]' < "$act_file" 2>/dev/null)
+        if [[ "$active" =~ ^(stx|${prefix})-(gdrive|onedrive)$ ]] && echo "$all" | grep -qx "${active}:"; then
             echo "$active"
             return
         fi
     fi
     if echo "$all" | grep -qx "${prefix}-gdrive:"; then
         echo "${prefix}-gdrive"
+        return
     elif echo "$all" | grep -qx "${prefix}-onedrive:"; then
         echo "${prefix}-onedrive"
+        return
     fi
+    if [ -f "$SHARED_ACTIVE_REMOTE_FILE" ]; then
+        local s_active
+        s_active=$(tr -d '[:space:]' < "$SHARED_ACTIVE_REMOTE_FILE" 2>/dev/null)
+        if [[ "$s_active" =~ ^stx-(gdrive|onedrive)$ ]] && echo "$all" | grep -qx "${s_active}:"; then
+            echo "$s_active"
+            return
+        fi
+    fi
+    if echo "$all" | grep -qx "stx-gdrive:"; then
+        echo "stx-gdrive"
+    elif echo "$all" | grep -qx "stx-onedrive:"; then
+        echo "stx-onedrive"
+    fi
+}
+
+# 在本地 rclone.conf 中直接复制已有 remote 配置块为新名称（免重新浏览器授权）
+copy_rclone_remote_section() {
+    local src_remote="$1"
+    local dst_remote="$2"
+    [ -z "$src_remote" ] || [ -z "$dst_remote" ] && return 1
+    [ "$src_remote" == "$dst_remote" ] && return 0
+
+    local rconf
+    rconf=$(get_rclone_config_path)
+    if [ ! -f "$rconf" ]; then
+        error "未找到 rclone 配置文件: $rconf"
+        return 1
+    fi
+    if head -n 5 "$rconf" 2>/dev/null | grep -q "RCLONE_ENCRYPT_V0:"; then
+        error "检测到 rclone.conf 已启用密码加密，无法直接复制配置块，请使用重新授权方式配置"
+        return 1
+    fi
+
+    local tmp_conf
+    tmp_conf=$(mktemp "${rconf}.stx_tmp.XXXXXX") || return 1
+    chmod --reference="$rconf" "$tmp_conf" 2>/dev/null || chmod 600 "$tmp_conf"
+
+    if ! SRC_R="$src_remote" DST_R="$dst_remote" perl -e '
+        use strict;
+        use warnings;
+        my $src = $ENV{SRC_R};
+        my $dst = $ENV{DST_R};
+        my ($in_file) = @ARGV;
+        open my $fh, "<", $in_file or exit 2;
+        my @lines = <$fh>;
+        close $fh;
+
+        my @src_body = ();
+        my $found_src = 0;
+        my $mode = "";
+        my @out = ();
+
+        for my $line (@lines) {
+            if ($line =~ /^\s*\[([^\]]+)\]\s*$/) {
+                my $sec = $1;
+                if ($sec eq $src) {
+                    $found_src = 1;
+                    $mode = "src";
+                    push @out, $line;
+                    next;
+                } elsif ($sec eq $dst) {
+                    $mode = "dst_skip";
+                    next;
+                } else {
+                    $mode = "other";
+                    push @out, $line;
+                    next;
+                }
+            }
+            if ($mode eq "src") {
+                push @src_body, $line;
+                push @out, $line;
+            } elsif ($mode eq "dst_skip") {
+                next;
+            } else {
+                push @out, $line;
+            }
+        }
+
+        exit 3 unless $found_src;
+        while (@src_body && $src_body[-1] =~ /^\s*$/) { pop @src_body; }
+        while (@out && $out[-1] =~ /^\s*$/) { pop @out; }
+        push @out, "\n" if @out;
+        push @out, "[$dst]\n", @src_body, "\n";
+        print @out;
+    ' "$rconf" > "$tmp_conf"; then
+        rm -f "$tmp_conf"
+        error "从 $rconf 读取 [$src_remote] 配置块失败"
+        return 1
+    fi
+
+    if ! mv -f "$tmp_conf" "$rconf"; then
+        rm -f "$tmp_conf"
+        error "写入 $rconf 失败"
+        return 1
+    fi
+
+    rclone listremotes 2>/dev/null | grep -qx "${dst_remote}:"
+}
+
+# 启用整机共享云盘后，激活当前实例（及提拔来源实例），并可选一键归拢本机其它实例共用该云盘
+apply_shared_remote_to_instances() {
+    local shared_remote="$1"
+    local src_inst="${2:-}"
+    echo "$shared_remote" > "$SHARED_ACTIVE_REMOTE_FILE"
+    echo "$shared_remote" > "$ACTIVE_REMOTE_FILE"
+    if [ -n "$src_inst" ] && [[ "$src_inst" =~ ^[0-9]+$ ]]; then
+        echo "$shared_remote" > "/root/.st${src_inst}_active_remote"
+    fi
+
+    local idx cur_eff note_i
+    local -a bound_others=()
+    local bound_desc=""
+    for idx in $(seq 1 "$MAX_INSTANCES"); do
+        [ "$idx" -eq "$CURRENT_INSTANCE" ] && continue
+        [ -n "$src_inst" ] && [ "$idx" -eq "$src_inst" ] && continue
+        [ -f "/root/SillyTavern_${idx}/config.yaml" ] || continue
+        cur_eff=$(get_rclone_remote "$idx")
+        if [ -n "$cur_eff" ] && [ "$cur_eff" != "$shared_remote" ]; then
+            bound_others+=("$idx")
+            note_i=""
+            [ -f "/root/.st${idx}_note" ] && note_i=$(tr -d '\r\n' < "/root/.st${idx}_note" 2>/dev/null)
+            bound_desc="${bound_desc:+${bound_desc}, }实例${idx}${note_i:+(${note_i})}[${cur_eff}]"
+        fi
+    done
+
+    if [ ${#bound_others[@]} -gt 0 ]; then
+        echo -e "检测到本机其它实例当前仍绑定着各自独立的云盘配置: ${YELLOW}${bound_desc}${NC}"
+        local unify_ans=""
+        read -r -p "是否将它们也统一切换为共用 ${shared_remote}（各实例各自的云端目录保持不变）? [Y/n] (默认 Y): " unify_ans
+        if [[ ! "$unify_ans" =~ ^[nN]$ ]]; then
+            for idx in "${bound_others[@]}"; do
+                echo "$shared_remote" > "/root/.st${idx}_active_remote"
+            done
+            success "已将本机全部已安装实例统一归拢至整机共享云盘: ${shared_remote}"
+        else
+            info "已保留上述实例原有的独立云盘绑定（未单独绑盘的实例及后续新建实例将自动共用 ${shared_remote}）"
+        fi
+    else
+        success "本机所有已安装实例及后续新建实例均已自动共用: ${shared_remote}"
+    fi
+}
+
+# 整机共享云盘连通测试通过后，可选清理已归拢实例下同网盘类型的冗余旧单实例配置块 (stN-gdrive / stN-onedrive)
+offer_cleanup_redundant_dedicated_remotes() {
+    local shared_remote="$1"
+    local suffix=""
+    case "$shared_remote" in
+        stx-gdrive)   suffix="gdrive" ;;
+        stx-onedrive) suffix="onedrive" ;;
+        *) return 0 ;;
+    esac
+
+    local all_r idx cand
+    local -a redundant=()
+    all_r=$(rclone listremotes 2>/dev/null)
+    for idx in $(seq 1 "$MAX_INSTANCES"); do
+        cand="st${idx}-${suffix}"
+        if echo "$all_r" | grep -qx "${cand}:" && [ "$(get_rclone_remote "$idx")" == "$shared_remote" ]; then
+            redundant+=("$cand")
+        fi
+    done
+
+    if [ ${#redundant[@]} -gt 0 ]; then
+        local clean_ans=""
+        read -r -p "是否顺手清理已归拢实例的旧独立配置项 (${redundant[*]})，避免多个令牌副本并存? [Y/n] (默认 Y): " clean_ans
+        if [[ ! "$clean_ans" =~ ^[nN]$ ]]; then
+            local r_old
+            for r_old in "${redundant[@]}"; do
+                rclone config delete "$r_old" 2>/dev/null || true
+            done
+            success "已清理冗余旧单实例配置项: ${redundant[*]}"
+        fi
+    fi
+}
+
+# 将本机已有实例的独立云盘配置一键提拔为整机共享云盘（免重新浏览器授权）
+promote_instance_remote_interactive() {
+    local -a inst_remotes=()
+    mapfile -t inst_remotes < <(list_all_instance_dedicated_remotes)
+    if [ ${#inst_remotes[@]} -eq 0 ]; then
+        warn "本机暂未检测到任何实例独立云盘配置 (stN-gdrive / stN-onedrive)，请直接选择「1. 整机共享云盘」授权一次即可"
+        return 1
+    fi
+
+    echo -e "--------------------------------------------------------------"
+    echo -e "检测到本机已有以下实例云盘凭证（可直接提拔为整机共享，无需重新打开浏览器授权）："
+    local i=1 r r_inst r_note r_cp r_norm
+    for r in "${inst_remotes[@]}"; do
+        r_inst="${r#st}"; r_inst="${r_inst%%-*}"
+        r_note=""
+        [ -f "/root/.st${r_inst}_note" ] && r_note=$(tr -d '\r\n' < "/root/.st${r_inst}_note" 2>/dev/null)
+        r_cp="SillyTavern_${r_inst}_Backups"
+        if [ -f "/root/.st${r_inst}_cloud_path" ]; then
+            if r_norm=$(normalize_cloud_path "$(cat "/root/.st${r_inst}_cloud_path" 2>/dev/null)") && [ -n "$r_norm" ]; then
+                r_cp="$r_norm"
+            fi
+        fi
+        echo -e "  ${i}. ${GREEN}${r}${NC} — 来自 实例 ${r_inst}${r_note:+ (${r_note})} [目录: ${r_cp}]"
+        ((i++))
+    done
+    echo -e "  0. 取消"
+    echo -e "--------------------------------------------------------------"
+
+    local src_remote=""
+    if [ ${#inst_remotes[@]} -eq 1 ]; then
+        local one_ans=""
+        read -r -p "确认将 ${inst_remotes[0]} 提拔为整机共享云盘? [Y/n] (默认 Y): " one_ans
+        if [[ "$one_ans" =~ ^[nN]$ ]]; then
+            info "已取消"
+            return 0
+        fi
+        src_remote="${inst_remotes[0]}"
+    else
+        local sel_idx=""
+        read -r -p "请选择要提拔为整机共享的云盘编号 [1-${#inst_remotes[@]}, 0 取消]: " sel_idx
+        if [ -z "$sel_idx" ] || [ "$sel_idx" == "0" ]; then
+            info "已取消"
+            return 0
+        elif ! [[ "$sel_idx" =~ ^[1-9][0-9]*$ ]] || [ "$sel_idx" -gt "${#inst_remotes[@]}" ]; then
+            error "无效选择"
+            return 1
+        fi
+        src_remote="${inst_remotes[$((sel_idx-1))]}"
+    fi
+
+    local dst_remote="" src_inst=""
+    src_inst="${src_remote#st}"; src_inst="${src_inst%%-*}"
+    case "$src_remote" in
+        *-gdrive)   dst_remote="stx-gdrive" ;;
+        *-onedrive) dst_remote="stx-onedrive" ;;
+        *) error "不支持的云盘类型: $src_remote"; return 1 ;;
+    esac
+
+    if rclone listremotes 2>/dev/null | grep -qx "${dst_remote}:"; then
+        local ow_sh=""
+        warn "本机已存在整机共享配置 ${dst_remote}"
+        read -r -p "是否用 ${src_remote} 的凭证覆盖现有的 ${dst_remote}? [Y/n] (默认 Y): " ow_sh
+        if [[ "$ow_sh" =~ ^[nN]$ ]]; then
+            info "已取消"
+            return 0
+        fi
+    fi
+
+    if ! copy_rclone_remote_section "$src_remote" "$dst_remote"; then
+        error "提拔共享云盘配置失败"
+        return 1
+    fi
+
+    success "已将 ${src_remote} 提拔为整机共享云盘: ${dst_remote}"
+    apply_shared_remote_to_instances "$dst_remote" "$src_inst"
+
+    info "正在测试共享云盘连接并确保当前实例目录 (${CLOUD_PATH}) 就绪..."
+    local mk_err=""
+    if mk_err=$(rclone mkdir "${dst_remote}:${CLOUD_PATH}" 2>&1); then
+        success "连接成功！当前实例云端目录已就绪: ${dst_remote}:${CLOUD_PATH}"
+        offer_cleanup_redundant_dedicated_remotes "$dst_remote"
+    else
+        warn "共享云盘连接测试未通过（可能是所选来源 ${src_remote} 自身的授权已过期）："
+        echo -e "${YELLOW}$(echo "$mk_err" | tail -n 2 | tr '\n' ' ' | head -c 200)${NC}"
+        warn "若该凭证已过期，请重新进入 [2. 配置云盘 -> 1. 整机共享云盘] 授权一次即可全机生效"
+    fi
+    return 0
 }
 
 # 云端全量留档统计（网盘端全量永久保留所有历史存档，不自动删除任何云端旧包）
@@ -2495,8 +2819,8 @@ summarize_cloud_backups() {
     return 0
 }
 
-# 执行单次自动云备份（$1: 1=cron 静默模式, 0=菜单交互测试模式）
-run_cloud_backup_job() {
+# 执行单次自动云备份（内部无锁实现，由 run_cloud_backup_job 加整机文件锁串行调用）
+_run_cloud_backup_job_unlocked() {
     local quiet="${1:-1}"
     mkdir -p "$BACKUP_DIR"
 
@@ -2565,6 +2889,46 @@ run_cloud_backup_job() {
         ret=1
     fi
     return $ret
+}
+
+# 执行单次自动云备份（$1: 1=cron 静默模式, 0=菜单交互测试模式；带整机 flock 排队锁防多实例同点并发冲突）
+run_cloud_backup_job() {
+    local quiet="${1:-1}"
+    if ! command -v flock &> /dev/null; then
+        _run_cloud_backup_job_unlocked "$quiet"
+        return $?
+    fi
+
+    local lock_dir="/var/lock"
+    if [ ! -d "$lock_dir" ] || [ ! -w "$lock_dir" ]; then
+        lock_dir="/tmp"
+    fi
+    local lock_file="${lock_dir}/stx_cloud_backup.lock"
+    local lock_fd="" rc=0
+    if ! exec {lock_fd}>"$lock_file" 2>/dev/null; then
+        _run_cloud_backup_job_unlocked "$quiet"
+        return $?
+    fi
+
+    if ! flock -n "$lock_fd"; then
+        local wait_sec=3600
+        if [ "$quiet" -eq 0 ]; then
+            wait_sec=600
+            info "检测到本机其它实例正在执行云端备份，正在排队等待其完成..."
+        fi
+        if ! flock -w "$wait_sec" "$lock_fd"; then
+            exec {lock_fd}>&- 2>/dev/null || true
+            log_cloud_backup "[ERR] 实例 $CURRENT_INSTANCE 等待整机云备份排队锁超时 (${wait_sec}s)，跳过本次上传"
+            [ "$quiet" -eq 0 ] && error "等待本机云备份排队锁超时 (${wait_sec}s)"
+            return 1
+        fi
+    fi
+
+    _run_cloud_backup_job_unlocked "$quiet"
+    rc=$?
+    flock -u "$lock_fd" 2>/dev/null || true
+    exec {lock_fd}>&- 2>/dev/null || true
+    return $rc
 }
 
 # 读取超长/多行折行 token（关闭 icanon 4095 字节行缓冲上限，兼容 Windows 终端硬折行与前后提示语）
@@ -3151,7 +3515,7 @@ cloud_menu() {
             echo -e "rclone 状态: ${RED}✗ 未安装${NC}"
         fi
 
-        local all_remotes active_remote
+        local all_remotes active_remote other_dedicated
         all_remotes=$(list_rclone_remotes)
         active_remote=$(get_rclone_remote)
         if [ -n "$all_remotes" ]; then
@@ -3159,10 +3523,7 @@ cloud_menu() {
             while IFS= read -r r; do
                 [ -z "$r" ] && continue
                 local label=""
-                case "$r" in
-                    *-gdrive)   label="Google Drive" ;;
-                    *-onedrive) label="OneDrive" ;;
-                esac
+                label=$(format_remote_label "$r")
                 if [ "$r" == "$active_remote" ]; then
                     echo -e "  ${GREEN}● $label${NC} (remote: $r) ${YELLOW}[活跃]${NC}"
                 else
@@ -3171,6 +3532,10 @@ cloud_menu() {
             done <<< "$all_remotes"
         else
             echo -e "云盘配置: ${YELLOW}未配置${NC}"
+            other_dedicated=$(list_all_instance_dedicated_remotes | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+            if [ -n "$other_dedicated" ]; then
+                echo -e "共享提示: ${CYAN}检测到本机其它实例已配云盘 (${other_dedicated})，进 [2] 可一键设为整机共享（免重授权）${NC}"
+            fi
         fi
 
         local cur_local_keep
@@ -3214,7 +3579,7 @@ cloud_menu() {
 
         echo -e "--------------------------------------------------------------"
         echo -e "  1. 安装 rclone"
-        echo -e "  2. 配置云盘 (Google Drive / OneDrive)"
+        echo -e "  2. 配置云盘 (支持整机一次授权共享 / 已有凭证一键转共享)"
         echo -e "  3. 手动上传本地备份到云盘"
         echo -e "  4. 查看云端备份"
         echo -e "  5. 从云端下载备份"
@@ -3244,6 +3609,40 @@ cloud_menu() {
                 if ! command -v rclone &> /dev/null; then
                     error "请先安装 rclone (选项 1)"; read -p "按回车继续..."; continue
                 fi
+                local has_ded_remotes=""
+                has_ded_remotes=$(list_all_instance_dedicated_remotes)
+                echo -e "--------------------------------------------------------------"
+                echo -e "请选择云盘授权范围:"
+                echo -e "  1. ${GREEN}整机共享云盘${NC}（推荐：本机认证一次，所有实例及新建实例自动共用）"
+                echo -e "  2. 仅当前实例独立云盘（实例 ${CURRENT_INSTANCE} 专用，适合绑定不同网盘账号）"
+                if [ -n "$has_ded_remotes" ]; then
+                    echo -e "  3. ${CYAN}将本机已有实例的云盘直接提拔为「整机共享」（免重新浏览器授权）${NC}"
+                fi
+                echo -e "  0. 取消"
+                echo -e "--------------------------------------------------------------"
+                local scope_sel="" is_shared_scope=1 remote_prefix="stx"
+                if [ -n "$has_ded_remotes" ]; then
+                    read -r -p "选择 [1/2/3/0, 直接回车默认 1]: " scope_sel
+                else
+                    read -r -p "选择 [1/2/0, 直接回车默认 1]: " scope_sel
+                fi
+                scope_sel="${scope_sel:-1}"
+                case "$scope_sel" in
+                    1) is_shared_scope=1; remote_prefix="stx" ;;
+                    2) is_shared_scope=0; remote_prefix="st${CURRENT_INSTANCE}" ;;
+                    3)
+                        if [ -n "$has_ded_remotes" ]; then
+                            promote_instance_remote_interactive
+                            read -p "按回车继续..."
+                            continue
+                        else
+                            error "无效选择"; read -p "按回车继续..."; continue
+                        fi
+                        ;;
+                    0) info "已取消"; read -p "按回车继续..."; continue ;;
+                    *) error "无效选择"; read -p "按回车继续..."; continue ;;
+                esac
+
                 echo -e "--------------------------------------------------------------"
                 echo -e "请选择网盘类型:"
                 echo -e "  1. Google Drive"
@@ -3252,10 +3651,11 @@ cloud_menu() {
                 read -p "选择 [1/2]: " cloud_type
                 local remote_name="" drive_type=""
                 case $cloud_type in
-                    1) remote_name="st${CURRENT_INSTANCE}-gdrive"; drive_type="drive" ;;
-                    2) remote_name="st${CURRENT_INSTANCE}-onedrive"; drive_type="onedrive" ;;
+                    1) remote_name="${remote_prefix}-gdrive"; drive_type="drive" ;;
+                    2) remote_name="${remote_prefix}-onedrive"; drive_type="onedrive" ;;
                     *) error "无效选择"; read -p "按回车继续..."; continue ;;
                 esac
+                local do_overwrite_remote=0
                 if rclone listremotes 2>/dev/null | grep -qx "${remote_name}:"; then
                     warn "已存在 $remote_name 配置"
                     read -p "确认覆盖现有配置? (y/n): " ow
@@ -3263,7 +3663,7 @@ cloud_menu() {
                         info "已取消，保留原配置"
                         read -p "按回车继续..."; continue
                     fi
-                    rclone config delete "$remote_name" 2>/dev/null
+                    do_overwrite_remote=1
                 fi
                 if [ -z "$DISPLAY" ] && ! command -v xdg-open &> /dev/null; then
                     local ssh_ip ipv4 ipv6 server_ip ssh_user
@@ -3311,6 +3711,7 @@ cloud_menu() {
                             echo -e "  2. 保持该终端不关闭，回到这里按回车"
                             echo -e "  3. 在本地浏览器打开 rclone 显示的 http://127.0.0.1:53682/... 链接完成授权"
                             read -p "按回车继续..."
+                            [ "$do_overwrite_remote" -eq 1 ] && rclone config delete "$remote_name" 2>/dev/null
                             rclone config create "$remote_name" "$drive_type" 2>&1
                             ;;
                         2)
@@ -3329,20 +3730,28 @@ cloud_menu() {
                                 read -p "按回车继续..."; continue
                             fi
                             info "正在创建云盘配置（若 OneDrive 询问盘符，直接按默认提示回车即可）..."
+                            [ "$do_overwrite_remote" -eq 1 ] && rclone config delete "$remote_name" 2>/dev/null
                             rclone config create "$remote_name" "$drive_type" token "$token_json"
                             ;;
                         *) error "无效选择"; read -p "按回车继续..."; continue ;;
                     esac
                 else
                     read -p "按回车开始配置..."
+                    [ "$do_overwrite_remote" -eq 1 ] && rclone config delete "$remote_name" 2>/dev/null
                     rclone config create "$remote_name" "$drive_type" 2>&1
                 fi
                 if rclone listremotes 2>/dev/null | grep -qx "${remote_name}:"; then
-                    echo "$remote_name" > "$ACTIVE_REMOTE_FILE"
-                    success "云盘配置完成并已设为活跃云盘: $remote_name"
+                    if [ "$is_shared_scope" -eq 1 ]; then
+                        success "整机共享云盘配置完成: $remote_name"
+                        apply_shared_remote_to_instances "$remote_name"
+                    else
+                        echo "$remote_name" > "$ACTIVE_REMOTE_FILE"
+                        success "当前实例独立云盘配置完成并已设为活跃云盘: $remote_name"
+                    fi
                     info "测试云端连接..."
                     if rclone mkdir "${remote_name}:${CLOUD_PATH}"; then
                         success "连接成功，已就绪云端目录: ${CLOUD_PATH}"
+                        [ "$is_shared_scope" -eq 1 ] && offer_cleanup_redundant_dedicated_remotes "$remote_name"
                     else
                         warn "连接测试失败（常见于 OneDrive 无头粘贴 Token 后尚未绑定 drive_id 盘符）"
                         local reconn_ans=""
@@ -3352,6 +3761,7 @@ cloud_menu() {
                             info "正在重新测试云端连接..."
                             if rclone mkdir "${remote_name}:${CLOUD_PATH}"; then
                                 success "重连并测试成功，已就绪云端目录: ${CLOUD_PATH}"
+                                [ "$is_shared_scope" -eq 1 ] && offer_cleanup_redundant_dedicated_remotes "$remote_name"
                             else
                                 warn "重连后目录创建仍未成功，请检查网络或重新配置"
                             fi
@@ -3473,7 +3883,7 @@ cloud_menu() {
                         local -a rmarr=()
                         while IFS= read -r r; do
                             rmarr+=("$r")
-                            echo -e "  $i. $r"
+                            echo -e "  $i. $(format_remote_label "$r") ($r)"
                             ((i++))
                         done <<< "$remotes_list"
                         echo -e "  0. 取消"
@@ -3483,18 +3893,57 @@ cloud_menu() {
                         fi
                     fi
                     if [ -n "$target_remote" ]; then
-                        read -p "确认删除云盘配置 ($target_remote)? (y/n): " c
-                        if [ "$c" == "y" ]; then
-                            rclone config delete "$target_remote"
-                            if [ -f "$ACTIVE_REMOTE_FILE" ] && [ "$(cat "$ACTIVE_REMOTE_FILE")" == "$target_remote" ]; then
-                                rm -f "$ACTIVE_REMOTE_FILE"
+                        if [[ "$target_remote" =~ ^stx-(gdrive|onedrive)$ ]]; then
+                            local idx using_str=""
+                            for idx in $(seq 1 "$MAX_INSTANCES"); do
+                                [ -f "/root/SillyTavern_${idx}/config.yaml" ] || continue
+                                if [ "$(get_rclone_remote "$idx")" == "$target_remote" ]; then
+                                    using_str="${using_str:+${using_str}, }实例${idx}"
+                                fi
+                            done
+                            warn "注意: ${target_remote} 是「整机共享云盘」，当前正被以下实例使用: ${using_str:-无}"
+                            read -p "确认从整机删除共享云盘配置 ($target_remote)? (y/n): " c
+                            if [ "$c" == "y" ]; then
+                                rclone config delete "$target_remote"
+                                if [ -f "$SHARED_ACTIVE_REMOTE_FILE" ] && [ "$(tr -d '[:space:]' < "$SHARED_ACTIVE_REMOTE_FILE" 2>/dev/null)" == "$target_remote" ]; then
+                                    rm -f "$SHARED_ACTIVE_REMOTE_FILE"
+                                fi
+                                local saved_del_inst="$CURRENT_INSTANCE"
+                                for idx in $(seq 1 "$MAX_INSTANCES"); do
+                                    if [ -f "/root/.st${idx}_active_remote" ] && [ "$(tr -d '[:space:]' < "/root/.st${idx}_active_remote" 2>/dev/null)" == "$target_remote" ]; then
+                                        rm -f "/root/.st${idx}_active_remote"
+                                    fi
+                                    [ -f "/root/SillyTavern_${idx}/config.yaml" ] || continue
+                                    load_instance "$idx"
+                                    if [ -z "$(get_rclone_remote "$idx")" ]; then
+                                        if [ -n "$(get_cloud_cron_line "$idx")" ] || [ -n "$(get_paused_backup_time "cloud")" ]; then
+                                            clean_cloud_cron "$idx"
+                                            clear_paused_backup_mode "cloud"
+                                            info "实例 ${idx} 已无可用云盘配置，已同步关闭其定时自动上传"
+                                        fi
+                                    fi
+                                done
+                                load_instance "$saved_del_inst"
+                                success "整机共享云盘配置已删除: $target_remote"
                             fi
-                            if [ -z "$(list_rclone_remotes)" ]; then
-                                clean_cloud_cron "$CURRENT_INSTANCE"
-                                clear_paused_backup_mode "cloud"
-                                info "本实例已无任何云盘配置，已同步关闭定时自动上传"
+                        else
+                            read -p "确认删除当前实例独立云盘配置 ($target_remote)? (y/n): " c
+                            if [ "$c" == "y" ]; then
+                                rclone config delete "$target_remote"
+                                if [ -f "$ACTIVE_REMOTE_FILE" ] && [ "$(tr -d '[:space:]' < "$ACTIVE_REMOTE_FILE" 2>/dev/null)" == "$target_remote" ]; then
+                                    rm -f "$ACTIVE_REMOTE_FILE"
+                                fi
+                                local fallback_r
+                                fallback_r=$(get_rclone_remote)
+                                if [ -n "$fallback_r" ]; then
+                                    info "本实例已自动切换使用可用云盘: ${fallback_r} ($(format_remote_label "$fallback_r"))"
+                                else
+                                    clean_cloud_cron "$CURRENT_INSTANCE"
+                                    clear_paused_backup_mode "cloud"
+                                    info "本实例已无任何云盘配置，已同步关闭定时自动上传"
+                                fi
+                                success "云盘配置已删除: $target_remote"
                             fi
-                            success "云盘配置已删除: $target_remote"
                         fi
                     fi
                 fi
@@ -3510,20 +3959,24 @@ cloud_menu() {
                 else
                     local cur_active
                     cur_active=$(get_rclone_remote)
-                    echo -e "当前活跃: ${GREEN}${cur_active:-无}${NC}"
+                    echo -e "当前活跃: ${GREEN}${cur_active:-无}${NC}${cur_active:+ ($(format_remote_label "$cur_active"))}"
                     echo -e "可选云盘:"
                     local i=1 r
                     local -a rmarr=()
                     while IFS= read -r r; do
                         rmarr+=("$r")
-                        echo -e "  $i. $r"
+                        echo -e "  $i. $(format_remote_label "$r") ($r)"
                         ((i++))
                     done <<< "$remotes_list"
                     echo -e "  0. 取消"
                     read -p "切换到? " sw_sel
                     if [[ "$sw_sel" =~ ^[1-9][0-9]*$ ]] && [ "$sw_sel" -le "${#rmarr[@]}" ]; then
-                        echo "${rmarr[$((sw_sel-1))]}" > "$ACTIVE_REMOTE_FILE"
-                        success "已切换活跃云盘: ${rmarr[$((sw_sel-1))]}"
+                        local chosen_r="${rmarr[$((sw_sel-1))]}"
+                        echo "$chosen_r" > "$ACTIVE_REMOTE_FILE"
+                        if [[ "$chosen_r" =~ ^stx-(gdrive|onedrive)$ ]]; then
+                            echo "$chosen_r" > "$SHARED_ACTIVE_REMOTE_FILE"
+                        fi
+                        success "已切换活跃云盘: ${chosen_r} ($(format_remote_label "$chosen_r"))"
                     fi
                 fi
                 ;;
@@ -4431,6 +4884,20 @@ instance_menu() {
 
                 detect_instances
                 if [ ${#INSTALLED_INSTANCES[@]} -eq 0 ]; then
+                    if command -v rclone &> /dev/null && rclone listremotes 2>/dev/null | grep -qE '^stx-(gdrive|onedrive):$'; then
+                        local del_shared=""
+                        read -p "本机所有实例均已删除，是否同时清理整机共享云盘配置 (stx-gdrive / stx-onedrive)? [y/N] (默认 N 保留): " del_shared
+                        if [[ "$del_shared" =~ ^[yY]$ ]]; then
+                            local sr
+                            for sr in "stx-gdrive" "stx-onedrive"; do
+                                if rclone listremotes 2>/dev/null | grep -qx "${sr}:"; then
+                                    rclone config delete "$sr" 2>/dev/null
+                                    info "已删除整机共享云盘配置: $sr"
+                                fi
+                            done
+                            rm -f "$SHARED_ACTIVE_REMOTE_FILE"
+                        fi
+                    fi
                     info "本机所有 stx 实例均已卸载完毕，即将退出脚本。"
                     exit 0
                 elif [ "$sel" == "$saved_instance" ]; then
