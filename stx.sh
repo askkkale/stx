@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # =================================================================
-# SillyTavern 管理脚本 (stx) - v4.0.0 多实例版
+# SillyTavern 管理脚本 (stx) - v4.0.1 多实例版
 # =================================================================
 # 支持在同一台服务器上运行多个独立的 SillyTavern 实例（上限可自选 1~20，默认 5）
 # 用法:
@@ -16,6 +16,17 @@
 # 与单实例版的 st 命令相互独立，可在同一台机器共存
 # 路径布局: 实例 N -> /root/SillyTavern_N (stN.service, /root/stN_backups, 建议端口 8001 起排)
 #           /root/SillyTavern 由单实例 st 版专用，本脚本不使用
+# =================================================================
+# v4.0.1 变更:
+#   - 优化: Google Drive 云备份新增自适应大分片传输——上传前按本机实时空闲内存与备份包体积自动匹配
+#     32M ~ 512M 分片（如空闲内存 >=2.5G 的机器传大包自动启用 512M 分片，将 1.9G~3G 存档的 API
+#     请求数从数百次压降至 4~6 次，大幅规避内置公共 client_id 每分钟配额 403 限流重传，同时保护
+#     小内存机器不挤占酒馆运行内存；亦支持环境变量 STX_DRIVE_CHUNK_SIZE 手动指定）
+#   - 优化: rclone 云传输统一增加跨分钟冷静重试与超时封顶（--retries 3 --retries-sleep 25s
+#     --low-level-retries 5 --timeout 2m --contimeout 30s）——撞上每分钟配额墙时等待跨过当前分钟
+#     再重试，且最多重试 3 轮即停下转入本地兜底留存，杜绝后台死循环刷流量
+#   - 增强: [2. 配置云盘] 选择 Google Drive 时支持选填自定义 OAuth Client ID / Secret（直接回车
+#     即可免申请跳过）；优化 cloud_backup.log 失败摘要提取，优先捕获 403/配额/超时关键报错行
 # =================================================================
 # v4.0.0 变更:
 #   - 升级: 版本号升级至三段式语义化版本 v4.0.0；云盘授权改为「按机器一次授权，整机实例共享」
@@ -123,7 +134,7 @@
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # --- 常量 ---
-STX_VERSION="v4.0.0"
+STX_VERSION="v4.0.1"
 DEFAULT_MAX_INSTANCES=5
 HARD_MAX_INSTANCES=20
 MAX_INSTANCES=$DEFAULT_MAX_INSTANCES
@@ -2803,6 +2814,127 @@ promote_instance_remote_interactive() {
     return 0
 }
 
+# 读取本机当前可用空闲内存（单位: MiB；优先取 MemAvailable，兜底 MemFree+Buffers+Cached）
+get_available_mem_mb() {
+    if [ -r /proc/meminfo ]; then
+        local avail_mb
+        avail_mb=$(awk '
+            /^MemAvailable:/ { avail = $2 }
+            /^MemFree:/      { free = $2 }
+            /^Buffers:/      { buf = $2 }
+            /^Cached:/       { cache = $2 }
+            END {
+                kb = (avail > 0) ? avail : (free + buf + cache)
+                if (kb > 0) printf "%d", int(kb / 1024)
+            }
+        ' /proc/meminfo 2>/dev/null)
+        if [[ "$avail_mb" =~ ^[0-9]+$ ]] && [ "$avail_mb" -gt 0 ]; then
+            echo "$avail_mb"
+            return 0
+        fi
+    fi
+    echo "512"
+}
+
+# 按本机实时空闲内存与待传备份包大小自适应计算 Google Drive 上传分片大小 (32M ~ 512M)
+# 可通过环境变量 STX_DRIVE_CHUNK_SIZE (如 128M / 256M / 512M) 手动覆盖
+select_gdrive_chunk_size() {
+    local src_file="${1:-}"
+    if [[ "${STX_DRIVE_CHUNK_SIZE:-}" =~ ^[1-9][0-9]*(M|G)$ ]]; then
+        printf '%s' "$STX_DRIVE_CHUNK_SIZE"
+        return 0
+    fi
+
+    local avail_mb ram_cap_mb=64
+    avail_mb=$(get_available_mem_mb)
+    if [ "$avail_mb" -ge 2560 ]; then
+        ram_cap_mb=512
+    elif [ "$avail_mb" -ge 1280 ]; then
+        ram_cap_mb=256
+    elif [ "$avail_mb" -ge 640 ]; then
+        ram_cap_mb=128
+    elif [ "$avail_mb" -ge 320 ]; then
+        ram_cap_mb=64
+    else
+        ram_cap_mb=32
+    fi
+
+    local chunk_mb="$ram_cap_mb"
+    if [ -n "$src_file" ] && [ -f "$src_file" ]; then
+        local f_bytes=""
+        f_bytes=$(stat -c '%s' "$src_file" 2>/dev/null || wc -c < "$src_file" 2>/dev/null | tr -d '[:space:]')
+        if [[ "$f_bytes" =~ ^[0-9]+$ ]] && [ "$f_bytes" -gt 0 ]; then
+            local f_mb=$(( (f_bytes + 1048575) / 1048576 ))
+            local need_mb=512
+            if [ "$f_mb" -le 32 ]; then
+                need_mb=32
+            elif [ "$f_mb" -le 64 ]; then
+                need_mb=64
+            elif [ "$f_mb" -le 128 ]; then
+                need_mb=128
+            elif [ "$f_mb" -le 256 ]; then
+                need_mb=256
+            fi
+            if [ "$need_mb" -lt "$chunk_mb" ]; then
+                chunk_mb="$need_mb"
+            fi
+        fi
+    fi
+
+    printf '%sM' "$chunk_mb"
+}
+
+_RCLONE_HAS_RETRIES_SLEEP=""
+RCLONE_TRANSFER_ARGS=()
+RCLONE_TRANSFER_DESC=""
+
+rclone_supports_retries_sleep() {
+    if [ -z "$_RCLONE_HAS_RETRIES_SLEEP" ]; then
+        if rclone copy --help 2>/dev/null | grep -q -- '--retries-sleep'; then
+            _RCLONE_HAS_RETRIES_SLEEP="1"
+        else
+            _RCLONE_HAS_RETRIES_SLEEP="0"
+        fi
+    fi
+    [ "$_RCLONE_HAS_RETRIES_SLEEP" == "1" ]
+}
+
+# 构建 rclone 上传/下载稳妥传输参数（自适应大分片 + 跨分钟冷静重试 + 次数与超时封顶）
+# 参数: $1=remote 名称, $2=模式(upload|download), $3=本地源文件路径(可选)
+build_rclone_transfer_args() {
+    local remote="$1"
+    local mode="${2:-upload}"
+    local src_file="${3:-}"
+    RCLONE_TRANSFER_ARGS=(--retries 3 --low-level-retries 5 --timeout 2m --contimeout 30s)
+    local desc_parts="重试上限 3 次"
+
+    if rclone_supports_retries_sleep; then
+        RCLONE_TRANSFER_ARGS+=(--retries-sleep 25s)
+        desc_parts="跨分钟重试上限 3 次/间隔 25s"
+    fi
+
+    if [ "$mode" == "upload" ] && [[ "$remote" == *-gdrive ]]; then
+        local chunk_sz
+        chunk_sz=$(select_gdrive_chunk_size "$src_file")
+        RCLONE_TRANSFER_ARGS+=(--drive-chunk-size "$chunk_sz")
+        desc_parts="自适应分片 ${chunk_sz}，${desc_parts}"
+    fi
+
+    RCLONE_TRANSFER_DESC="$desc_parts"
+}
+
+# 提取 rclone 报错关键摘要（优先捕获 403/配额/超时/令牌失效等核心错误行）
+extract_rclone_err_brief() {
+    local raw="$1"
+    [ -z "$raw" ] && return 0
+    local hit=""
+    hit=$(printf '%s\n' "$raw" | grep -iE 'ERROR|Failed|Quota|403|429|timeout|expired|invalid_grant|unauthorized' | tail -n 2 | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g' | head -c 220)
+    if [ -z "$hit" ]; then
+        hit=$(printf '%s\n' "$raw" | tail -n 2 | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g' | head -c 220)
+    fi
+    printf '%s' "$hit"
+}
+
 # 云端全量留档统计（网盘端全量永久保留所有历史存档，不自动删除任何云端旧包）
 summarize_cloud_backups() {
     local remote="$1"
@@ -2857,13 +2989,18 @@ _run_cloud_backup_job_unlocked() {
     [ "$PACK_WARN" -eq 1 ] && note=" (打包期间有在线聊天写入，已容错校验通过)"
     [ "$quiet" -eq 0 ] && success "本地打包完成: $cb_bname ($pkg_size)$note"
 
-    [ "$quiet" -eq 0 ] && info "正在上传至 ${cb_remote}:${CLOUD_PATH}/ ..."
-    local rclone_err up_rc
+    build_rclone_transfer_args "$cb_remote" "upload" "$full_pkg"
+    local chunk_tag=""
+    if [[ "$cb_remote" == *-gdrive ]]; then
+        chunk_tag=", ${RCLONE_TRANSFER_DESC%%，*}"
+    fi
+    [ "$quiet" -eq 0 ] && info "正在上传至 ${cb_remote}:${CLOUD_PATH}/ (${RCLONE_TRANSFER_DESC}) ..."
+    local rclone_err="" up_rc=0
     if [ "$quiet" -eq 0 ]; then
-        rclone copy "$full_pkg" "${cb_remote}:${CLOUD_PATH}/" --progress
+        rclone copy "$full_pkg" "${cb_remote}:${CLOUD_PATH}/" "${RCLONE_TRANSFER_ARGS[@]}" --progress
         up_rc=$?
     else
-        rclone_err=$(rclone copy "$full_pkg" "${cb_remote}:${CLOUD_PATH}/" 2>&1)
+        rclone_err=$(rclone copy "$full_pkg" "${cb_remote}:${CLOUD_PATH}/" "${RCLONE_TRANSFER_ARGS[@]}" 2>&1)
         up_rc=$?
     fi
 
@@ -2876,7 +3013,7 @@ _run_cloud_backup_job_unlocked() {
         fi
         cleanup_old_backups "CLOUD" "$local_keep_days"
         cleanup_old_backups "AUTO"
-        log_cloud_backup "[OK] 上传成功: $cb_bname ($pkg_size) -> ${cb_remote}:${CLOUD_PATH}/${note} | ${CLOUD_CLEAN_SUMMARY} | ${LOCAL_CLEAN_SUMMARY}"
+        log_cloud_backup "[OK] 上传成功: $cb_bname (${pkg_size}${chunk_tag}) -> ${cb_remote}:${CLOUD_PATH}/${note} | ${CLOUD_CLEAN_SUMMARY} | ${LOCAL_CLEAN_SUMMARY}"
         [ "$quiet" -eq 0 ] && success "云端上传完成！${CLOUD_CLEAN_SUMMARY}；${LOCAL_CLEAN_SUMMARY}"
     else
         local err_brief fallback_keep="$local_keep_days"
@@ -2886,8 +3023,8 @@ _run_cloud_backup_job_unlocked() {
         fi
         cleanup_old_backups "CLOUD" "$fallback_keep"
         cleanup_old_backups "AUTO"
-        err_brief=$(echo "$rclone_err" | tail -n 2 | tr '\n' ' ' | head -c 200)
-        log_cloud_backup "[ERR] 上传失败: $cb_bname -> ${cb_remote}:${CLOUD_PATH}/ (${err_brief:-exit=$up_rc}) | 本地兜底保留近 ${fallback_keep} 日存档"
+        err_brief=$(extract_rclone_err_brief "$rclone_err")
+        log_cloud_backup "[ERR] 上传失败: $cb_bname (${pkg_size}${chunk_tag}) -> ${cb_remote}:${CLOUD_PATH}/ (${err_brief:-exit=$up_rc}) | 本地兜底保留近 ${fallback_keep} 日存档"
         [ "$quiet" -eq 0 ] && error "云端上传失败（本地已兜底保留近 ${fallback_keep} 日存档，防未上传包丢失）"
         ret=1
     fi
@@ -3668,6 +3805,23 @@ cloud_menu() {
                     fi
                     do_overwrite_remote=1
                 fi
+                local -a gd_client_args=()
+                local gd_custom_cid="" gd_custom_csec=""
+                if [ "$drive_type" == "drive" ]; then
+                    echo -e "${CYAN}提示: 直接按回车即可免申请跳过（上传已内置 32M~512M 自适应大分片防公共配额限流）${NC}"
+                    read -r -p "自定义 Google Client ID (选填，直接回车跳过): " gd_custom_cid
+                    gd_custom_cid="${gd_custom_cid//[[:space:]]/}"
+                    if [ -n "$gd_custom_cid" ]; then
+                        read -r -p "请输入对应的 Google Client Secret: " gd_custom_csec
+                        gd_custom_csec="${gd_custom_csec//[[:space:]]/}"
+                        if [ -z "$gd_custom_csec" ]; then
+                            warn "未输入 Client Secret，已改用 rclone 默认内置凭证"
+                            gd_custom_cid=""
+                        else
+                            gd_client_args=(client_id "$gd_custom_cid" client_secret "$gd_custom_csec")
+                        fi
+                    fi
+                fi
                 if [ -z "$DISPLAY" ] && ! command -v xdg-open &> /dev/null; then
                     local ssh_ip ipv4 ipv6 server_ip ssh_user
                     ssh_user="${SUDO_USER:-root}"
@@ -3715,12 +3869,16 @@ cloud_menu() {
                             echo -e "  3. 在本地浏览器打开 rclone 显示的 http://127.0.0.1:53682/... 链接完成授权"
                             read -p "按回车继续..."
                             [ "$do_overwrite_remote" -eq 1 ] && rclone config delete "$remote_name" 2>/dev/null
-                            rclone config create "$remote_name" "$drive_type" 2>&1
+                            rclone config create "$remote_name" "$drive_type" "${gd_client_args[@]}" 2>&1
                             ;;
                         2)
                             echo ""
                             echo -e "${YELLOW}请在你的本地电脑终端运行：${NC}"
-                            echo -e "  ${CYAN}rclone authorize \"${drive_type}\"${NC}"
+                            if [ -n "$gd_custom_cid" ]; then
+                                echo -e "  ${CYAN}rclone authorize \"${drive_type}\" \"${gd_custom_cid}\" \"${gd_custom_csec}\"${NC}"
+                            else
+                                echo -e "  ${CYAN}rclone authorize \"${drive_type}\"${NC}"
+                            fi
                             echo -e "浏览器授权完成后，复制终端里 Paste the following 下方那整段 ${YELLOW}{...} JSON${NC}"
                             echo -e "${CYAN}(支持超 4KB 长 Token 与 Windows 终端多行折行直接粘贴；直接按回车可取消)${NC}"
                             local token_json
@@ -3734,14 +3892,14 @@ cloud_menu() {
                             fi
                             info "正在创建云盘配置（若 OneDrive 询问盘符，直接按默认提示回车即可）..."
                             [ "$do_overwrite_remote" -eq 1 ] && rclone config delete "$remote_name" 2>/dev/null
-                            rclone config create "$remote_name" "$drive_type" token "$token_json"
+                            rclone config create "$remote_name" "$drive_type" "${gd_client_args[@]}" token "$token_json"
                             ;;
                         *) error "无效选择"; read -p "按回车继续..."; continue ;;
                     esac
                 else
                     read -p "按回车开始配置..."
                     [ "$do_overwrite_remote" -eq 1 ] && rclone config delete "$remote_name" 2>/dev/null
-                    rclone config create "$remote_name" "$drive_type" 2>&1
+                    rclone config create "$remote_name" "$drive_type" "${gd_client_args[@]}" 2>&1
                 fi
                 if rclone listremotes 2>/dev/null | grep -qx "${remote_name}:"; then
                     if [ "$is_shared_scope" -eq 1 ]; then
@@ -3795,8 +3953,9 @@ cloud_menu() {
                     local fidx=$((sel-1))
                     if [ $fidx -ge 0 ] && [ $fidx -lt ${#local_files[@]} ]; then
                         local upload_file="${local_files[$fidx]}"
-                        info "正在上传: $(basename "$upload_file") -> ${remote}:${CLOUD_PATH}/"
-                        rclone copy "$upload_file" "${remote}:${CLOUD_PATH}/" --progress && \
+                        build_rclone_transfer_args "$remote" "upload" "$upload_file"
+                        info "正在上传: $(basename "$upload_file") -> ${remote}:${CLOUD_PATH}/ (${RCLONE_TRANSFER_DESC})"
+                        rclone copy "$upload_file" "${remote}:${CLOUD_PATH}/" "${RCLONE_TRANSFER_ARGS[@]}" --progress && \
                             success "上传完成" || error "上传失败"
                     else error "无效选择"; fi
                 else
@@ -3852,8 +4011,9 @@ cloud_menu() {
                         local_fname=$(next_unique_backup_name "$BACKUP_DIR" "${dl_base}_DOWNLOADED" ".tar.gz")
                         local tmp_dl="$BACKUP_DIR/.dl_tmp_$$"
                         mkdir -p "$tmp_dl"
-                        info "正在下载: ${remote_fname} -> ${local_fname}"
-                        if rclone copy "${remote}:${CLOUD_PATH}/${remote_fname}" "$tmp_dl/" --progress && \
+                        build_rclone_transfer_args "$remote" "download"
+                        info "正在下载: ${remote_fname} -> ${local_fname} (${RCLONE_TRANSFER_DESC})"
+                        if rclone copy "${remote}:${CLOUD_PATH}/${remote_fname}" "$tmp_dl/" "${RCLONE_TRANSFER_ARGS[@]}" --progress && \
                            [ -f "$tmp_dl/$remote_fname" ] && \
                            mv -f "$tmp_dl/$remote_fname" "$BACKUP_DIR/$local_fname"; then
                             rm -rf "$tmp_dl"
