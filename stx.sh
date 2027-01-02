@@ -26,7 +26,8 @@
 #     --low-level-retries 5 --timeout 2m --contimeout 30s）——撞上每分钟配额墙时等待跨过当前分钟
 #     再重试，且最多重试 3 轮即停下转入本地兜底留存，杜绝后台死循环刷流量
 #   - 增强: [2. 配置云盘] 选择 Google Drive 时支持选填自定义 OAuth Client ID / Secret（直接回车
-#     即可免申请跳过）；优化 cloud_backup.log 失败摘要提取，优先捕获 403/配额/超时关键报错行
+#     即可免申请跳过），无头粘贴 Token 显式附加 config_refresh_token false 防拉起本地刷新端口；
+#     优化 cloud_backup.log 失败摘要提取，优先捕获 403/配额/超时关键报错行
 # =================================================================
 # v4.0.0 变更:
 #   - 升级: 版本号升级至三段式语义化版本 v4.0.0；云盘授权改为「按机器一次授权，整机实例共享」
@@ -2890,7 +2891,7 @@ RCLONE_TRANSFER_DESC=""
 
 rclone_supports_retries_sleep() {
     if [ -z "$_RCLONE_HAS_RETRIES_SLEEP" ]; then
-        if rclone copy --help 2>/dev/null | grep -q -- '--retries-sleep'; then
+        if rclone help flags 2>/dev/null | grep -q -- '--retries-sleep'; then
             _RCLONE_HAS_RETRIES_SLEEP="1"
         else
             _RCLONE_HAS_RETRIES_SLEEP="0"
@@ -3892,7 +3893,7 @@ cloud_menu() {
                             fi
                             info "正在创建云盘配置（若 OneDrive 询问盘符，直接按默认提示回车即可）..."
                             [ "$do_overwrite_remote" -eq 1 ] && rclone config delete "$remote_name" 2>/dev/null
-                            rclone config create "$remote_name" "$drive_type" "${gd_client_args[@]}" token "$token_json"
+                            rclone config create "$remote_name" "$drive_type" "${gd_client_args[@]}" config_refresh_token false token "$token_json"
                             ;;
                         *) error "无效选择"; read -p "按回车继续..."; continue ;;
                     esac
