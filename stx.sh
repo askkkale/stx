@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # =================================================================
-# SillyTavern 管理脚本 (stx) - v3.2.0 多实例版
+# SillyTavern 管理脚本 (stx) - v4.0.0 多实例版
 # =================================================================
 # 支持在同一台服务器上运行多个独立的 SillyTavern 实例（上限可自选 1~20，默认 5）
 # 用法:
@@ -17,14 +17,16 @@
 # 路径布局: 实例 N -> /root/SillyTavern_N (stN.service, /root/stN_backups, 建议端口 8001 起排)
 #           /root/SillyTavern 由单实例 st 版专用，本脚本不使用
 # =================================================================
-# v3.2.0 变更:
-#   - 升级: 云盘授权改为「按机器一次授权，整机实例共享」(stx-gdrive / stx-onedrive)——同一台机器只需
-#     认证一次网盘，本机所有已有及后续新建实例均可直接共用（各实例继续保持独立的 st/子目录 路径、定时
-#     开关与本地保留天数）；同时兼容保留单实例独立绑盘选项 (stN-*)
+# v4.0.0 变更:
+#   - 升级: 版本号升级至三段式语义化版本 v4.0.0；云盘授权改为「按机器一次授权，整机实例共享」
+#     (stx-gdrive / stx-onedrive)——同一台机器只需认证一次网盘，本机所有已有及后续新建实例均可直接
+#     共用（各实例继续保持独立的 st/子目录 路径、定时开关与本地保留天数）；同时兼容保留单实例独立
+#     绑盘选项 (stN-*)
 #   - 新增: 支持一键将本机任意已有实例的云盘配置提拔为「整机共享云盘」（直接克隆本地 rclone.conf 配置
 #     块并可选一键归拢全机实例，免重新打开浏览器授权）
 #   - 优化: 自动云备份新增整机级 flock 文件排队锁，多实例同时间点触发定时上传时自动串行排队执行，防止
-#     并发刷新令牌冲突或同时打包占满带宽；删除单实例时自动保护整机共享云盘配置不误删
+#     并发刷新令牌冲突或同时打包占满带宽；删除单实例时自动保护整机共享云盘配置不误删；单实例菜单 [9]
+#     切换活跃共享云盘时仅作用于当前实例偏好，不覆写已有整机默认共享盘
 # =================================================================
 # v3.12 变更:
 #   - 升级: 云端留档改为「云盘全量保留 + 本地自选天数」——网盘端全量永久保留所有历史备份（不再自动
@@ -121,7 +123,7 @@
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # --- 常量 ---
-STX_VERSION="v3.2.0"
+STX_VERSION="v4.0.0"
 DEFAULT_MAX_INSTANCES=5
 HARD_MAX_INSTANCES=20
 MAX_INSTANCES=$DEFAULT_MAX_INSTANCES
@@ -2489,6 +2491,7 @@ format_remote_label() {
 }
 
 # 列出指定实例（默认当前实例）所有可用的云盘 remote（含整机共享 stx-* 与本实例独立 stN-*）
+# shellcheck disable=SC2120
 list_rclone_remotes() {
     command -v rclone &> /dev/null || return
     local inst="${1:-$CURRENT_INSTANCE}"
@@ -3973,7 +3976,7 @@ cloud_menu() {
                     if [[ "$sw_sel" =~ ^[1-9][0-9]*$ ]] && [ "$sw_sel" -le "${#rmarr[@]}" ]; then
                         local chosen_r="${rmarr[$((sw_sel-1))]}"
                         echo "$chosen_r" > "$ACTIVE_REMOTE_FILE"
-                        if [[ "$chosen_r" =~ ^stx-(gdrive|onedrive)$ ]]; then
+                        if [[ "$chosen_r" =~ ^stx-(gdrive|onedrive)$ ]] && [ ! -f "$SHARED_ACTIVE_REMOTE_FILE" ]; then
                             echo "$chosen_r" > "$SHARED_ACTIVE_REMOTE_FILE"
                         fi
                         success "已切换活跃云盘: ${chosen_r} ($(format_remote_label "$chosen_r"))"

@@ -1,4 +1,4 @@
-# stx — SillyTavern 多实例管理脚本 (v3.2.0)
+# stx — SillyTavern 多实例管理脚本 (v4.0.0)
 
 支持在同一台 Debian / Ubuntu 服务器上独立部署、管理多个 SillyTavern 实例（实例槽位上限支持 `1 ~ 20` 自选，默认 `5` 个），与单实例 `st` 脚本路径分离、互不干扰。
 
